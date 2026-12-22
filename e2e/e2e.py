@@ -3,7 +3,7 @@
 """StorPool 完整 e2e 流程脚本（P1-1，机器 C：feat/e2e-scripts）
 
 三件套分层：
-  mock-control-plane/selftest.py — 协议层：mock 端点 HTTP 语义自检（18 用例）
+  mock-control-plane/selftest.py — 协议层：mock 端点 HTTP 语义自检（24 用例）
   e2e/hapctl.py                  — 设备层：HAP 构建/安装/启动 + uitest 驱动原语
   e2e/e2e.py                     — 流程层：本文件（编排协议层 + 设备层成完整 e2e）
 
@@ -59,8 +59,8 @@ PORT = 8765
 BASE = f'http://127.0.0.1:{PORT}'
 LOG_DIR = os.path.join(HERE, 'logs')
 
-# selftest.py 18 用例（协议层，作阶段校验基准）
-SELFTEST_CASES = 18
+# selftest.py 24 用例（协议层，作阶段校验基准；a1e354e 起用例 19-24 入库）
+SELFTEST_CASES = 24
 
 
 # ============================================================
@@ -202,7 +202,7 @@ def try_start_emulator() -> bool:
 
 
 # ============================================================
-# 阶段 http：协议层自检（selftest.py 18 用例）
+# 阶段 http：协议层自检（selftest.py 24 用例）
 # ============================================================
 
 def phase_http(rep: Report) -> bool:
@@ -223,7 +223,7 @@ def phase_http(rep: Report) -> bool:
         m = re.search(r'(\d+) passed, (\d+) failed', out)
         passed, failed = (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
         ok = p.returncode == 0 and failed == 0 and passed == SELFTEST_CASES
-        rep.expect('协议层自检（selftest.py 18 用例）', ok,
+        rep.expect(f'协议层自检（selftest.py {SELFTEST_CASES} 用例）', ok,
                    f'{passed} passed / {failed} failed',
                    out.strip().splitlines()[-1] if out.strip() else 'no output')
         if not ok:
@@ -246,7 +246,19 @@ def expected_report_sha256() -> str:
 
 
 def wait_for(ui: UiTree, pattern, timeout=20, poll=1.5):
-    """轮询 dump 直到文本正则命中（可见），返回首个命中节点，超时 None"""
+    """轮询 dump 直到文本正则命中（可见），返回首个命中节点，超时 None
+
+    ⚠ P2-8 锚定审计注记（2026-10-19，round6）：
+    本函数是**存在性等待**——只认「文本出现过」，不区分本轮/遗留。
+    安全前提 = 断言点处于「卸载重装 + 单次流程」结构（phase_device 全部
+    断言点满足：uninstall→install→aa start 后 UI 全新，无旧文案残留路径）。
+    **多轮循环场景（401 自愈循环、soak 阶段 B 等）禁止直接用本函数等待
+    注册类文案**——旧轮文案残留会立即误匹配（soak r5 实锤的「滞后一轮」
+    陷阱）。必须用 heal401._wait_re_register 式锚定：serverTime 严格大于
+    本轮基准值才认。注入测试见 round6 交付（4/4：锚定拒绝旧值/返回新值/
+    存在性误匹配对照/基数=0 退化对照）。真机实证：heal401 场景注册文案
+    为覆盖形态（单槽位更新），锚定系无害兜底。
+    """
     rx = re.compile(pattern)
     deadline = time.time() + timeout
     while time.time() < deadline:
