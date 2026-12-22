@@ -1,7 +1,12 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { sha256Hex, blockRanges, BlockRange } from './StorPoolNapi';
-import { NamespaceNode, HttpError } from '../net/ControlPlaneClient';
+import {
+  NamespaceNode, HttpError, ControlPlaneClient, DownloadError, DownloadErrorKind
+} from '../net/ControlPlaneClient';
+import {
+  DownloadCoordinator, DownloadCoordinatorCallbacks, DownloadTaskState
+} from '../net/DownloadCoordinator';
 
 /**
  * H4 分片下载器
@@ -18,6 +23,10 @@ import { NamespaceNode, HttpError } from '../net/ControlPlaneClient';
  *   全文件——本地 sha256Hex == 元数据 node.sha256（或 X-Content-Sha256）
  *
  * 进度：每片/每阶段回调一次；由调用方驱动 UI 与 keeper.publishProgress（P0-3 真实进度）
+ *
+ * round 7（P2-3 接线）：单片请求改由 DownloadCoordinator 编排（串行泵 + 六类失败处置），
+ *   本类只负责文件级组合：分片规划 / 重组 / 全文件 sha256 / 落盘 / 进度。
+ *   元数据缺 sha256 时保留原有 http 直连兜底（从响应头取 X-Content-Sha256）。
  */
 
 /** 单片响应（contentSha = 响应头 X-Content-Sha256，全文件 sha） */
@@ -125,6 +134,52 @@ export class ChunkedDownloader {
   }
 
   /**
+   * 单片下载（编排器路径）：enqueue 一片 → 等终态 → 取回字节。
+   * 失败时抛 DownloadError（调用方按 kind 处置）；编排器的 onCorrupted /
+   * onMetadataRefreshNeeded / onAuthHealNeeded 在失败前已先行触发。
+   */
+  private fetchRangeViaCoordinator(node: NamespaceNode, r: BlockRange,
+      client: ControlPlaneClient, token: string): Promise<Uint8Array> {
+    return new Promise<Uint8Array>((resolve, reject) => {
+      let settled: boolean = false;
+      let taskId: number = -1;
+      const cb: DownloadCoordinatorCallbacks = {
+        // 进度回调不参与结算：终态失败统一走 onFailed（携带 kind），
+        // 避免 sha_mismatch/unauthorized 等先被 onStateChange('failed') 退化成 protocol_error
+        onStateChange: (id: number, state: DownloadTaskState, note: string): void => {
+          return;
+        },
+        onSuccess: (id: number, nodeId: number, data: Uint8Array): void => {
+          if (id !== taskId || settled) {
+            return;
+          }
+          settled = true;
+          resolve(data);
+        },
+        onCorrupted: (id: number, nodeId: number, detail: string): void => {
+          return;  // onFailed 已带 sha_mismatch kind 结算
+        },
+        onMetadataRefreshNeeded: (id: number, nodeId: number): void => {
+          return;  // onFailed 已带 node_not_found kind 结算
+        },
+        onAuthHealNeeded: (id: number, nodeId: number, statusCode: number): void => {
+          return;  // onFailed 已带 unauthorized kind 结算
+        },
+        onFailed: (id: number, nodeId: number, kind: DownloadErrorKind,
+            detail: string): void => {
+          if (id !== taskId || settled) {
+            return;
+          }
+          settled = true;
+          reject(new DownloadError(kind, nodeId, 0, detail));
+        },
+      };
+      const coordinator = new DownloadCoordinator(client, (): string => token, cb);
+      taskId = coordinator.enqueue(node, r.offset, r.offset + r.length - 1);
+    });
+  }
+
+  /**
    * 分片下载 node（type='file'）到 destDir/<清洗后文件名>，返回结果（含 sha256 三方比对）。
    * @throws Error  参数非法 / 已取消 / 分片长度不符 / sha256 不匹配 / 落盘失败
    * @throws HttpError  401（身份失效→上层自愈）/ 404（墓碑）/ 400（目录节点）/ 416（Range 越界）
@@ -146,19 +201,29 @@ export class ChunkedDownloader {
     let received: number = 0;
 
     // ---- 阶段二：逐片下载（顺序 Range GET → 206 → 内存重组）----
+    // round 7：有元数据 sha256 时单片经 DownloadCoordinator 编排（重试/失败分发）；
+    // 元数据缺 sha 时保留 http 直连兜底（从响应头取 X-Content-Sha256 作期望值）。
+    const useCoord: boolean = shaExpected.length > 0;
+    const client: ControlPlaneClient = new ControlPlaneClient(this.baseUrl);
     for (let i = 0; i < ranges.length; i++) {
       if (this.cancelled) {
         throw new Error(`下载已取消（已收 ${received}/${node.size}B）`);
       }
       const r: BlockRange = ranges[i];
-      const rc: RangeChunk = await this.fetchRange(node.id, r);
-      if (rc.data.byteLength !== r.length) {
-        throw new Error(`分片 #${r.index} 长度不符：期望 ${r.length}B，实得 ${rc.data.byteLength}B`);
+      let data: Uint8Array = new Uint8Array(0);
+      if (useCoord) {
+        data = await this.fetchRangeViaCoordinator(node, r, client, this.token);
+      } else {
+        const rc: RangeChunk = await this.fetchRange(node.id, r);
+        if (shaExpected.length === 0 && rc.contentSha.length > 0) {
+          shaExpected = rc.contentSha; // 元数据缺 sha 时取响应头兜底
+        }
+        data = new Uint8Array(rc.data);
       }
-      if (shaExpected.length === 0 && rc.contentSha.length > 0) {
-        shaExpected = rc.contentSha; // 元数据缺 sha 时取响应头兜底
+      if (data.length !== r.length) {
+        throw new Error(`分片 #${r.index} 长度不符：期望 ${r.length}B，实得 ${data.length}B`);
       }
-      total.set(new Uint8Array(rc.data), r.offset);
+      total.set(data, r.offset);
       received += r.length;
       this.emit(onProgress, node.name, 'downloading', received, node.size,
         `分片 ${i + 1}/${ranges.length}（${r.length}B）`);

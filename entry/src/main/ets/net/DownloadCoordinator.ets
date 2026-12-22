@@ -1,4 +1,4 @@
-import { ControlPlaneClient, DownloadError, NamespaceNode } from './ControlPlaneClient';
+import { ControlPlaneClient, DownloadError, DownloadErrorKind, NamespaceNode } from './ControlPlaneClient';
 
 /**
  * 下载编排状态机（round 6，P2-3）——防御原语之上的可复用编排层
@@ -12,11 +12,14 @@ import { ControlPlaneClient, DownloadError, NamespaceNode } from './ControlPlane
  *   - 串行队列（并发=1，对齐 H4 语义）；任务入队/取消/清空
  *   - 失败处置按 DownloadErrorKind 六类状态机驱动（对照 round5 防御表）：
  *     sha_mismatch → 不重试，标记损坏回调
- *     size_mismatch → 整文件重拉一次，仍败则回调
- *     range_not_satisfiable → 携 total 修正游标后续传重试一次
+ *     size_mismatch → 按原区间重试一次，仍败则 failed
+ *     range_not_satisfiable → 若起点已越界（元数据 size 过期）→ failed + 元数据刷新信号；
+ *       否则把终点截到 total-1 重试一次
  *     node_not_found → 触发元数据刷新信号回调（不自拉元数据，信号外发）
  *     unauthorized → 上抛自愈信号（P0-2 链路归调用方/ViewModel，勿在此层私建）
  *     protocol_error → fail-fast 不吞
+ *   - 重试保持任务原始区间（round 7：任务可能是分片——round 6 的「整文件重拉 /
+ *     start=total 续传」只在全文件任务下成立，用于分片时会错位）
  *   - 状态变化回调透出（进度：queued → running → (queued 重试) → success/failed，
  *     供未来 publishProgress/实况窗联动）；重试总次数上限 2/任务（防无限循环）
  *
@@ -36,13 +39,25 @@ export interface DownloadCoordinatorCallbacks {
    * 状态变化（进度透出，供未来 publishProgress/实况窗联动）
    * @param note 状态说明（nodeId、字节数、重试序号、错误摘要）
    */
-  onStateChange(taskId: number, state: DownloadTaskState, note: string): void;
+  onStateChange: (taskId: number, state: DownloadTaskState, note: string) => void;
+  /**
+   * 任务成功：交付下载到的字节（round 7 补齐——此前仅状态文本，调用方无法拿到数据，
+   * 这是本层无法接线的根因）。供调用方重组分片 / 全文件 sha 校验 / 落盘。
+   * 可选：不提供时行为与 round 6 完全一致（仅状态回调）。
+   */
+  onSuccess?: (taskId: number, nodeId: number, data: Uint8Array) => void;
   /** sha_mismatch：标记损坏回调（不重试——元数据被篡改时重试结果同样不一致） */
-  onCorrupted(taskId: number, nodeId: number, detail: string): void;
+  onCorrupted: (taskId: number, nodeId: number, detail: string) => void;
   /** node_not_found：元数据刷新信号（不自拉元数据，信号外发；调用方可修复后重新入队） */
-  onMetadataRefreshNeeded(taskId: number, nodeId: number): void;
+  onMetadataRefreshNeeded: (taskId: number, nodeId: number) => void;
   /** unauthorized：401 自愈信号（P0-2 链路归调用方/ViewModel；自愈后可重新入队） */
-  onAuthHealNeeded(taskId: number, nodeId: number, statusCode: number): void;
+  onAuthHealNeeded: (taskId: number, nodeId: number, statusCode: number) => void;
+  /**
+   * 任务终态失败（重试用尽或不可重试）：结构化透出 kind，供调用方统一转错/中止。
+   * 可选；与 onCorrupted/onMetadataRefreshNeeded/onAuthHealNeeded 同时触发，
+   * 两者语义互不影响（前者给通用失败，后者给专用信号）。
+   */
+  onFailed?: (taskId: number, nodeId: number, kind: DownloadErrorKind, detail: string) => void;
 }
 
 /** 下载任务（队列元素） */
@@ -179,7 +194,7 @@ export class DownloadCoordinator {
     }
   }
 
-  /** 单任务执行：调 downloadRange（内含防御链），失败进六类状态机 */
+  /** 单任务执行：调 downloadRange（内含防御链） → 失败进六类状态机 */
   private async runTask(task: DownloadTask): Promise<void> {
     task.state = 'running';
     this.callbacks.onStateChange(task.id, 'running',
@@ -188,6 +203,9 @@ export class DownloadCoordinator {
       const token: string = this.tokenProvider();
       const data: Uint8Array = await this.client.downloadRange(token, task.node, task.start, task.end);
       task.state = 'success';
+      if (this.callbacks.onSuccess !== undefined) {
+        this.callbacks.onSuccess(task.id, task.node.id, data);
+      }
       this.callbacks.onStateChange(task.id, 'success', `node=${task.node.id} ${data.length}B`);
       return;
     } catch (e) {
@@ -200,70 +218,76 @@ export class DownloadCoordinator {
     }
   }
 
+  /** 终态失败统一出口：置 failed 并透出通用失败回调 */
+  private failTask(task: DownloadTask, kind: DownloadErrorKind, detail: string): void {
+    task.state = 'failed';
+    this.callbacks.onStateChange(task.id, 'failed', `${kind}: ${detail}`);
+    if (this.callbacks.onFailed !== undefined) {
+      this.callbacks.onFailed(task.id, task.node.id, kind, detail);
+    }
+  }
+
   /** 失败处置状态机（六类，对照 round5 防御表） */
   private handleFailure(task: DownloadTask, err: DownloadError): void {
     if (err.kind === 'sha_mismatch') {
       // 不重试，标记损坏回调
-      task.state = 'failed';
-      this.callbacks.onStateChange(task.id, 'failed', `sha_mismatch: ${err.detail}`);
+      this.failTask(task, err.kind, err.detail);
       this.callbacks.onCorrupted(task.id, err.nodeId, err.detail);
       return;
     }
 
     if (err.kind === 'size_mismatch') {
-      // 整文件重拉一次（预算内且未整拉过），仍败则回调
+      // 按原区间重试一次（round 7：不再把分片任务改成整文件重拉）
       if (!task.retriedFull && task.retryCount < DownloadCoordinator.MAX_RETRIES_PER_TASK) {
         task.retriedFull = true;
         task.retryCount += 1;
-        task.start = 0;
-        task.end = -1;
         task.state = 'queued';
         this.callbacks.onStateChange(task.id, 'queued',
-          `size_mismatch -> full re-pull (attempt ${task.retryCount}/${DownloadCoordinator.MAX_RETRIES_PER_TASK})`);
+          `size_mismatch -> retry same range (attempt ${task.retryCount}/${DownloadCoordinator.MAX_RETRIES_PER_TASK})`);
         this.queue.push(task);
         return;
       }
-      task.state = 'failed';
-      this.callbacks.onStateChange(task.id, 'failed', `size_mismatch: ${err.detail}`);
+      this.failTask(task, err.kind, err.detail);
       return;
     }
 
     if (err.kind === 'range_not_satisfiable') {
-      // 携 total 修正游标后续传重试一次（start 修正到文件尾）
+      // 起点已越界 = 本地元数据 size 过期（文件变短）→ 只能刷新元数据，重试无意义
       const total = extractTotalFromDetail(err.detail);
+      if (total >= 0 && task.start >= total) {
+        this.failTask(task, err.kind, err.detail);
+        this.callbacks.onMetadataRefreshNeeded(task.id, err.nodeId);
+        return;
+      }
+      // 终点超出文件尾 → 截到 total-1 重试一次
       if (total >= 0 && task.retryCount < DownloadCoordinator.MAX_RETRIES_PER_TASK) {
         task.retryCount += 1;
-        task.start = total;
-        task.end = -1;
+        task.end = total - 1;
         task.state = 'queued';
         this.callbacks.onStateChange(task.id, 'queued',
-          `range_not_satisfiable -> resume from ${total} (attempt ${task.retryCount}/${DownloadCoordinator.MAX_RETRIES_PER_TASK})`);
+          `range_not_satisfiable -> clamp end to ${task.end} (attempt ${task.retryCount}/${DownloadCoordinator.MAX_RETRIES_PER_TASK})`);
         this.queue.push(task);
         return;
       }
-      task.state = 'failed';
-      this.callbacks.onStateChange(task.id, 'failed', `range_not_satisfiable: ${err.detail}`);
+      this.failTask(task, err.kind, err.detail);
       return;
     }
 
     if (err.kind === 'node_not_found') {
       // 触发元数据刷新信号回调（不自拉元数据，信号外发）
-      task.state = 'failed';
-      this.callbacks.onStateChange(task.id, 'failed', `node_not_found: ${err.detail}`);
+      this.failTask(task, err.kind, err.detail);
       this.callbacks.onMetadataRefreshNeeded(task.id, err.nodeId);
       return;
     }
 
     if (err.kind === 'unauthorized') {
       // 上抛自愈信号（P0-2 链路归调用方/ViewModel，勿在此层私建）；自愈后可重新入队
-      task.state = 'failed';
-      this.callbacks.onStateChange(task.id, 'failed', `unauthorized: ${err.detail}`);
+      this.failTask(task, err.kind, err.detail);
       this.callbacks.onAuthHealNeeded(task.id, err.nodeId, err.statusCode);
       return;
     }
 
     // protocol_error：fail-fast 不吞（客户端逻辑错误/网络层异常）
-    task.state = 'failed';
-    this.callbacks.onStateChange(task.id, 'failed', `protocol_error: ${err.detail}`);
+    this.failTask(task, err.kind, err.detail);
   }
 }
