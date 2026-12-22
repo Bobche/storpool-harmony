@@ -1,4 +1,6 @@
-import { NamespaceNode, ControlPlaneClient, NamespaceResponse, HttpError } from '../net/ControlPlaneClient';
+import {
+  NamespaceNode, ControlPlaneClient, NamespaceResponse, HttpError, DownloadError
+} from '../net/ControlPlaneClient';
 import { NamespaceStore, NamespaceStat } from '../model/NamespaceStore';
 import { ChunkedDownloader, DownloadProgress, DownloadResult } from '../model/ChunkedDownloader';
 import keeper from '../model/backgroundKeeperInstance';
@@ -155,9 +157,18 @@ export struct NamespaceBrowser {
         + `${result.verified ? '通过' : '跳过'}，${result.durationMs}ms）→ ${result.filePath}`;
       this.dlOk = true;
     } catch (e) {
-      if (e instanceof HttpError && e.statusCode === 401) {
+      // round 7：编排器路径抛 DownloadError（携带 kind）；无元数据 sha 的 http 兜底路径仍抛 HttpError
+      if ((e instanceof HttpError && e.statusCode === 401)
+          || (e instanceof DownloadError && e.kind === 'unauthorized')) {
         this.dlMsg = '❌ 下载失败：身份失效（401），已触发自动重注册';
         this.model.selfHeal('namespace');
+      } else if (e instanceof DownloadError && e.kind === 'sha_mismatch') {
+        this.dlMsg = `❌ 下载失败: 内容校验失败（${e.detail}）`;
+      } else if (e instanceof DownloadError && e.kind === 'node_not_found') {
+        this.dlMsg = '❌ 下载失败：节点已不存在（404），已触发元数据刷新';
+        this.sync();
+      } else if (e instanceof DownloadError && e.kind === 'protocol_error') {
+        this.dlMsg = `❌ 下载失败: ${e.detail}`;
       } else {
         this.dlMsg = `❌ 下载失败: ${e}`;
       }
