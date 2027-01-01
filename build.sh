@@ -228,16 +228,111 @@ build_rust() {
     cd "${SCRIPT_DIR}"
 }
 
+# ---- node.js 自举（devecocli 运行依赖） ----
+# 顺序：系统 PATH 里的 node → ${DEVECO_HOME}/tools/node/node.exe
+#       → Windows + winget 自动安装 LTS → 手动安装指引
+try_path_node() {
+    local extra_dir="$1"
+    if [[ -d "${extra_dir}" && -x "${extra_dir}/node" ]]; then
+        export PATH="${extra_dir}:${PATH}"
+        return 0
+    fi
+    if [[ -f "${extra_dir}/node.exe" ]]; then
+        export PATH="${extra_dir}:${PATH}"
+        return 0
+    fi
+    return 1
+}
+
+ensure_node() {
+    if command -v node &>/dev/null; then
+        log_info "  node: $(node --version) ($(command -v node))"
+        return 0
+    fi
+
+    # DevEco Studio 自带 node（仅部分版本/环境下存在）
+    local candidates=()
+    if [[ -n "${DEVECO_HOME:-}" ]]; then
+        candidates+=("${DEVECO_HOME}/tools/node/node.exe")
+    fi
+    candidates+=("C:/Program Files/Huawei/DevEco Studio/tools/node/node.exe")
+    if [[ -n "${LOCALAPPDATA:-}" ]]; then
+        candidates+=("${LOCALAPPDATA//\\//}/Huawei/DevEco Studio/tools/node/node.exe")
+    fi
+
+    local deveco_node
+    for deveco_node in "${candidates[@]}"; do
+        if [[ -f "${deveco_node}" ]]; then
+            export PATH="$(dirname "${deveco_node}"):${PATH}"
+            log_info "  node: $(${deveco_node} --version) (${deveco_node})"
+            return 0
+        fi
+    done
+
+    # Windows：尝试 winget 安装 Node.js LTS
+    if command -v winget &>/dev/null; then
+        log_info "  node 未找到，尝试 winget 安装 OpenJS.NodeJS.LTS..."
+        winget install -e --id OpenJS.NodeJS.LTS \
+            --accept-source-agreements --accept-package-agreements || true
+        # winget 装完当前 shell 的 PATH 不一定会刷新，手动探测常见安装位置
+        local p
+        for p in "/c/Program Files/nodejs" "/c/Program Files (x86)/nodejs" \
+                 "/c/Program Files/Huawei/DevEco Studio/tools/node"; do
+            if try_path_node "${p}"; then
+                log_info "  node: $(node --version) (found after install: ${p})"
+                return 0
+            fi
+        done
+    fi
+
+    log_error "node 未找到（devecocli 依赖 node.js）。请任选其一："
+    log_error "  1. winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements"
+    log_error "  2. 或从 https://nodejs.org 安装后重开终端"
+    log_error "  3. 或安装 DevEco Studio（其 tools/node/node.exe 会被自动使用）"
+    exit 1
+}
+
+# ---- devecocli 自举 ----
+# 缺失时用 npm 全局安装（不走 sudo）；装完立刻校验 --version
+ensure_devecocli() {
+    if command -v devecocli &>/dev/null; then
+        log_info "  devecocli: $(devecocli --version)"
+        return 0
+    fi
+
+    if ! command -v npm &>/dev/null; then
+        log_error "npm 未找到（devecocli 需通过 npm 安装：npm install -g @deveco/deveco-cli）"
+        exit 1
+    fi
+
+    log_info "  devecocli 未找到，尝试 npm install -g @deveco/deveco-cli..."
+    npm_config_yes=true npm install -g @deveco/deveco-cli || true
+
+    if command -v devecocli &>/dev/null; then
+        log_info "  devecocli: $(devecocli --version)"
+        return 0
+    fi
+
+    log_error "devecocli 安装失败。请手动执行: npm install -g @deveco/deveco-cli"
+    exit 1
+}
+
 # ---- HAP 构建 ----
 build_hap() {
     log_info "开始 HAP 构建（devecocli）..."
 
-    if ! command -v devecocli &>/dev/null; then
-        log_error "devecocli 未找到。请安装: npm install -g @deveco/deveco-cli"
+    ensure_node
+    ensure_devecocli
+
+    # devecocli 1.3.0 的参数是 --build-mode（无 --project/--mode），且需在工程根目录执行
+    cd "${SCRIPT_DIR}"
+    if ! devecocli build --build-mode release; then
+        log_error "HAP 构建失败（devecocli build --build-mode release 返回非零）。"
+        log_error "  常见原因：未安装 DevEco Studio / SDK 未配置 / build-profile.json5 签名或 product 配置缺失"
+        log_error "  排查：确认 DevEco Studio 与 SDK 已安装（或先跑 bash build.sh --check 跳过构建仅查契约）"
         exit 1
     fi
 
-    devecocli build --project "${SCRIPT_DIR}" --mode release
     log_info "  ✓ HAP 构建完成"
 }
 
@@ -267,6 +362,11 @@ run_contract_check() {
     if [[ ! -f "${check_script}" ]]; then
         log_error "contract_check.py 未找到: ${check_script}"
         exit 1
+    fi
+
+    # Windows 版 python 不认 MSYS/Git Bash 的 /c/... 路径，有 cygpath 时转 Windows 路径
+    if command -v cygpath &>/dev/null; then
+        check_script="$(cygpath -w "${check_script}")"
     fi
 
     # 透传退出码（contract_check 内部 fail → sys.exit(1)）
