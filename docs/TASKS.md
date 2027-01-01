@@ -1,0 +1,117 @@
+# 任务台账（TASKS）
+
+- 生成：B-2（羲和），基线 `main` = `f934766`（2026-12-22）
+- 证据来源：`git log --oneline origin/main`（截至 `f934766` 共 46 个提交，含合并提交）+ `git show --name-only`
+- 规则：**只列 git 可证实的落地项**；任务号只在提交信息或受版本控制的文件里出现过才算有定义；缺号标「无定义（待裁决）」，**不臆造任务内容**。
+- 复现命令：
+
+```bash
+git log --format='%h %ad %s' --date=short origin/main
+grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' --include='*.sh' .
+```
+
+---
+
+## 1. 已落地（有 commit + 文件证据）
+
+| 任务 | 内容（取自 commit subject/body） | 主提交 | 关键文件 | 状态 |
+|---|---|---|---|---|
+| P0-1 | 增量同步 tombstone 删除语义 + 游标回退保护 | `fd72cb2` | `entry/src/main/ets/model/NamespaceStore.ets`、`entry/src/main/ets/net/ControlPlaneClient.ets` | 已入 main |
+| P0-1a | 节点墓碑（级联子树：`parentId` 链 BFS 收集后代） | `fd72cb2` | `mock-control-plane/server.py:72`（注释） | 已入 main |
+| P0-1b | 版本回退全量重拉修正（增量空响应勿误清库） | `2640863` | `entry/src/main/ets/components/NamespaceBrowser.ets`、`NamespaceStore.ets` | 已入 main |
+| P0-2 | 401 自愈：清身份 → 重注册 + 30s 冷却 | `fd72cb2`（业务面）/ `98aa5b3`（e2e 设备层用例） | `entry/src/main/ets/model/DeviceIdentity.ets`、`e2e/heal401.py`、`e2e/e2e.py` | 已入 main |
+| P0-3 | 保活合规（后台保活） | `c7b1105` | `entry/src/main/ets/model/BackgroundKeeper.ets` | 已入 main |
+| P0-4 | token Asset 加密存储 | `4c2f23c` | `entry/src/main/ets/model/DeviceIdentity.ets`，同提交含 `build.sh` | 已入 main |
+| P1-1 | e2e 脚本化：完整 e2e 流程 + HAP 安装/uitest 验证（20 用例全绿） | `b8069a6`、`909481a` | `e2e/e2e.py`、`e2e/hapctl.py` | 已入 main |
+| P1-2 | `build.sh` 双 ABI 编译自动化 | `4c2f23c`、`598c304`（多机可移植性） | `build.sh` | 已入 main |
+| P1-3 | Rust 自包含：`bep-protocol` + `syncthing-core` vendor 入库 | `e049bbb` | `rust/Cargo.toml`、`rust/vendor/bep-protocol/**`、`rust/vendor/syncthing-core/**`（23 个文件） | 已入 main |
+| P1-4 | NAPI async/buffer 基建 | `c7b1105` | `rust/storpool-napi/src/lib.rs`、`entry/src/main/ets/model/StorPoolNapi.ets` | 已入 main |
+| P1-6 | OpenAPI 契约文档（控制面 API 单一事实源） | `7474f88` | `docs/openapi.yaml` | 已入 main |
+| P1-7 | `Index.ets` 拆分（473 行 → 68 行装配壳）+ 拆分后遗症修复（V1 状态传递） | `1904fc9`、`3957a6d` | `entry/src/main/ets/pages/Index.ets`、`common/{Format,Theme,UiKit}.ets`、`sections/*.ets` | 已入 main |
+| P1-8 | `rcp.Session` 重构与生命周期修复（`http.createHttp` → 连接复用，模块级 `Map<baseUrl,Session>` 缓存） | `d573559`、`07c71a8` | `entry/src/main/ets/net/ControlPlaneClient.ets` | 已入 main |
+| P1-9 | debug/release 配置清理（release 启用混淆）+ release `.so` 入库（双 ABI strip） | `25041ba`、`3938ce3` | `entry/build-profile.json5`、`entry/obfuscation-rules.txt`、`entry/libs/*/libstorpool_napi.so` | 已入 main |
+| P1-10 | Range/sha 防御（纯函数校验 + `DownloadError` 分类） | `cf19cc3` | `entry/src/main/ets/net/ControlPlaneClient.ets` | 已入 main |
+| P1-13 | 长稳 soak：rcp Session 缓存无泄漏运行期证明 | `6287589`（`e2e/soak.py` 586 行）、`e472a5a`（P2-6 扩展） | `e2e/soak.py` | 已入 main |
+| P2-2 | `build.sh --check` 子命令：契约一致性检查 + 退出码透传 | `10e7424` | `build.sh`（调用 `tools/contract_check.py`） | 已入 main |
+| P2-3 | 下载编排状态机 `DownloadCoordinator` + 接线到 H4 分片路径 | `4b11ab3`、`453a1dc` | `entry/src/main/ets/net/DownloadCoordinator.ets`、`ChunkedDownloader.ets` | 已入 main |
+| P2-6 | arkts 观察项深挖：判定门参数化 + 静置阶段 + 三 run 定性 `warmup_converged` | `e472a5a` | `e2e/soak.py` | 已入 main |
+| P2-7 | release 构建全链路验证规程（clean 构建/双 ABI 核验/三场景 e2e） | `eaaf46a` | `e2e/release_check.md` | 已入 main |
+| P2-8 | heal401 锚定审计（`wait_for` 存在性等待安全前提注记；结论：无隐患，不改断言） | `fa5c176` | `e2e/e2e.py` | 已入 main |
+
+补充（无任务号，但属于同一批提交，供核对）：`8c02ad2`（NAPI sha256 0 字节 ArrayBuffer UB）、`c076a59`（ArkTS `throw err` → `throw new Error()`）、`b8fa9d1`（mock register 必填校验 `required=[deviceName, platform]`）、`a1e354e`（H4 边界用例入库，selftest 用例 19–24）、`6267162`（`SELFTEST_CASES` 18→24）、`2640863`（P0-1b 收敛补丁 + NamespaceStore sha256 列迁移）。
+
+## 2. 无定义 / 待裁决（仓库内查无任务内容）
+
+以下编号只出现在**任务指令或注释里**，`origin/main` 的提交信息与受版本控制文件均无对应任务定义或落地证据，按「无定义（待裁决）」记录：
+
+| 任务号 | 现状证据 | 判定 |
+|---|---|---|
+| P1-5 | `git log --all` 0 命中；受控文件 0 命中 | 无定义（待裁决） |
+| P1-11 | 仅 `e2e/soak.py:13` 文档字符串提到「任务指令要求先闭环 P1-11 再跑本脚本」，无定义与落地 | 无定义（待裁决） |
+| P1-12 | `git log --all` 0 命中；受控文件 0 命中 | 无定义（待裁决） |
+| P2-1 | `git log --all` 0 命中；受控文件 0 命中 | 无定义（待裁决） |
+| P2-4 | 仅有未合并分支 `origin/feat/contract-protocol-cases`（`904d692`，round 6）标题自称 P2-4；`main` 无此号 | 未入 main（待裁决是否合并） |
+| P2-5 | 仅有未合并分支 `origin/feat/build-doctor`（`5dd2d65`，round 6，`build.sh --doctor`）；`main` 无此号 | 未入 main（待裁决是否合并） |
+| P2-9 | 仅 `e2e/release_check.md:38` 提到「真机/送审需签名（P2-9 AGC 链路）」；无对应提交与实现 | 无定义（待裁决） |
+
+> 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
+
+## 3. 提交一览（`origin/main`，46 条，按时间倒序）
+
+```
+f934766 2026-12-22 fix(download): keep 401 self-heal when chunks come from coordinator
+453a1dc 2026-12-22 feat(download): wire DownloadCoordinator into H4 chunk path (P2-3)
+cedb8a8 2026-12-22 chore: .security/ 入 .gitignore——CodeArts 本地安全扫描配置非项目内容（工作区卫生）
+8c83fab 2026-12-22 merge: feat/e2e-soak——P1-13 长稳 soak（586 行）+ P2-6 arkts 观察项深挖 + P2-7 release 全链路验证规程
+427a012 2026-12-22 merge: fix/e2e-heal401-anchor——P2-8 heal401 锚定审计
+add7698 2026-12-22 merge: feat/p1-7-index-split——P1-7 Index.ets 拆分（473→68 行装配壳）+ V1 状态传递修复 + P0-1b 版本回退全量重拉修正 + NamespaceStore sha256 列迁移
+beb0f81 2026-12-22 merge: feat/download-coordinator——P2-3 下载编排状态机 + P1-10 Range/sha 防御 + P2-2 build.sh --check + register 必填校验
+fa5c176 2026-10-19 docs(e2e): P2-8 heal401 锚定审计——wait_for 存在性等待安全前提注记（结论：无隐患，不改断言逻辑）
+eaaf46a 2026-10-19 docs(e2e): P2-7 release 构建全链路验证规程——clean 构建/双ABI核验/三场景 e2e 验收命令级沉淀
+e472a5a 2026-10-19 feat(e2e): P2-6 arkts 观察项深挖——判定门参数化 + 静置阶段 + 三 run 定性 warmup_converged
+4b11ab3 2026-10-19 feat: 下载编排状态机 DownloadCoordinator——防御原语之上的可复用编排层
+6287589 2026-10-19 feat(e2e): P1-13 长稳 soak——rcp Session 缓存无泄漏运行期证明
+3957a6d 2026-10-19 fix(ui): P1-7 拆分后遗症修复——V1 状态传递双失效（模拟器冒烟证实）
+cf19cc3 2026-10-19 feat: H4 下载路径协议防御增强——Range/sha 校验纯函数 + DownloadError 分类
+6267162 2026-10-19 fix(e2e): SELFTEST_CASES 18→24 适配 a1e354e 用例扩充
+10e7424 2026-10-19 feat: build.sh --check 子命令——契约一致性检查 + 退出码透传
+b8fa9d1 2026-10-19 feat(mock): register 契约必填校验——required=[deviceName, platform]，缺失/空值/非字符串 400
+1904fc9 2026-10-19 refactor(ui): P1-7 Index.ets 拆分——473 行上帝组件→68 行装配壳
+2640863 2026-10-19 fix(ui): H4 收敛补丁——P0-1b 版本回退全量重拉修正(增量空响应勿误清库) + NamespaceStore sha256 列迁移(upsert/查询/rowToNode 贯通)
+a1e354e 2026-10-19 feat(mock): H4 边界用例入库——add-file 注入端点 + selftest 用例 19-24（0B/1B/块±1B/sha 分离/增量注入，A 本机 24/24 全绿）
+6ed080b 2026-10-19 merge: feat/contract-check——OpenAPI 契约一致性检查脚本（机器B：edf3564，stdlib-only，14P/1FAIL=契约差异待 A 裁决：mock register 不校验 required）
+d38e3a2 2026-10-19 merge: feat/build-sh-portability——build.sh 多机探测（机器B：598c304，DEVECO_HOME 三路径+8.3 短路径+cargo env 注入，运行验证归 C round5）
+4972025 2026-10-19 merge: feat/e2e-heal401——P0-2 401 自愈设备层 e2e 用例（机器C：98aa5b3，heal401 场景 11P/1SKIP，--run-slow 冷却 13P，合跑 30P/1SKIP）
+8fd157c 2026-10-19 merge: feat/release-napi-so——release .so 入库（机器C：3938ce3，双 ABI strip 后 -33%/-24%，符号三件套 strip 前后双验，替换后 e2e 20/20；实测修正 P1-9 定性：旧入库为 release 未 strip）
+51d26f9 2026-10-19 merge: feat/rcp-session——P1-8 rcp Session 生命周期修复（机器B：07c71a8，round4 门禁通过：模块级 Map<baseUrl,Session> 缓存惰性创建，close() 移除语义，JSON.stringify 显式序列化，401 自愈保留）
+edf3564 2026-10-19 feat: OpenAPI 契约一致性检查脚本 tools/contract_check.py
+598c304 2026-10-19 feat: build.sh 多机可移植性——DEVECO_HOME 三路径探测 + 8.3 短路径 + cargo env 注入
+98aa5b3 2026-10-19 feat: P0-2 401 自愈设备层 e2e 用例——heal401 场景补运行期验证空白
+07c71a8 2026-10-19 fix: rcp.Session 生命周期——模块级共享缓存 Map<baseUrl,Session> 惰性创建复用
+3938ce3 2026-10-19 feat: release .so 入库——P1-9 'debug .so 在产' 实体收尾（双 ABI strip 后产物）
+8c02ad2 2026-10-19 fix: NAPI sha256 0 字节 ArrayBuffer UB——from_raw_parts(ptr,0) 对 NULL/悬挂指针不合语义，短路空 Vec
+d4a20e6 2026-10-19 merge: feat/build-profile-cleanup——P1-9 debug/release 配置清理（机器C：25041ba）
+eb57a42 2026-10-19 merge: feat/rust-selfcontained——P1-3 Rust 自包含（机器C：e049bbb）
+25041ba 2026-10-19 P1-9 debug/release 配置清理：release 启用混淆（保守集）
+d573559 2026-10-19 P1-8 rcp Session 重构——ControlPlaneClient 从 http.createHttp 改为 rcp.Session 连接复用
+e049bbb 2026-10-19 P1-3 Rust 自包含：bep-protocol + syncthing-core vendor 入库
+4cbc76c 2026-10-19 merge: feat/p0-4-build——P0-4 Asset 加密 + P1-2 build.sh + P1-6 OpenAPI 契约（机器B：4c2f23c/c076a59/7474f88）
+7083162 2026-10-19 merge: feat/e2e-scripts——P1-1 e2e 脚本化（机器C：b8069a6 + 909481a 锁屏自愈）
+7474f88 2026-10-19 P1-6 OpenAPI 契约文档——控制面 API 单一事实源
+c076a59 2026-10-18 fix: ArkTS throw 限制——throw err 改为 throw new Error()
+4c2f23c 2026-10-18 P0-4 token Asset 加密存储 + P1-2 build.sh 双 ABI 编译自动化
+909481a 2026-10-18 e2e 健壮性：模拟器锁屏自动唤醒+上滑解锁（幂等）
+b8069a6 2026-10-18 P1-1 e2e 脚本化：完整 e2e 流程 + HAP 安装/uitest 验证（20 用例全绿）
+c7b1105 2026-10-18 H4 分片传输主链路 + P0-3 保活合规 + P1-4 NAPI async/buffer 基建
+fd72cb2 2026-10-17 P0-1/P0-2 修复：增量同步 tombstone 删除语义+游标回退保护、401 自愈（清身份→重注册+30s 冷却）
+dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册心跳 + 元数据同步 + 后台保活 + mock 控制面 + 双 ABI .so）
+```
+
+> 计数口径：`git rev-list --count origin/main` = 46（全部）；`--first-parent` = 21；`--no-merges` = 33。
+
+## 4. 已知未闭环（非任务号，来自提交信息自述）
+
+- `build.sh --hap` 的 devecocli 调用参数与 1.3.0 不符 —— **B-1 已在分支 `fix/build-hap-node-bootstrap` 修复，待合并**。
+- `build.sh --doctor` 三机自诊断 —— 在未合并分支 `origin/feat/build-doctor`（`5dd2d65`）。
+- 契约负例（Range/sha 面向 mock 加压）—— 在未合并分支 `origin/feat/contract-protocol-cases`（`904d692`）。
+- P2-9 签名链路（AGC）—— 仓库内无实现，需账号材料。
