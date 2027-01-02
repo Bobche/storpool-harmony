@@ -6,7 +6,10 @@
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, info};
 
-use crate::messages::Hello;
+use crate::messages::{
+    decode_header, decode_message, encode_header, encode_message, ClusterConfig, Hello,
+    MessageType, BEP_VERSION, MAX_MESSAGE_SIZE, MESSAGE_HEADER_LEN,
+};
 use crate::{Result, SyncthingError};
 use prost::Message;
 
@@ -156,9 +159,98 @@ pub async fn exchange_hello_server<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(their_hello)
 }
 
+// ============================================
+// K10: ClusterConfig 交换（Hello 之后的第一条集群配置消息）
+// ============================================
+
+/// 发送 ClusterConfig（K10）。
+///
+/// 帧格式与连接层一致：`[len: u32 BE][header: 2B][payload]`，帧头版本固定
+/// [`BEP_VERSION`]。发送前先经 [`ClusterConfig::validate`] 校验载荷语义，
+/// 校验失败不写出任何字节。
+pub async fn send_cluster_config<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    config: &ClusterConfig,
+) -> Result<()> {
+    config.validate()?;
+    let payload = encode_message(config)?;
+    let header = encode_header(MessageType::ClusterConfig, BEP_VERSION);
+    let total_len = header.len() + payload.len();
+    if total_len > MAX_MESSAGE_SIZE + MESSAGE_HEADER_LEN {
+        return Err(SyncthingError::protocol(format!(
+            "ClusterConfig too large: {} bytes",
+            total_len
+        )));
+    }
+
+    writer.write_u32(total_len as u32).await?;
+    writer.write_all(&header).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+
+    debug!(
+        "ClusterConfig sent: {} folder(s), secondary={}",
+        config.folders.len(),
+        config.secondary
+    );
+    Ok(())
+}
+
+/// 接收 ClusterConfig（K10 + K11）。
+///
+/// 校验帧长上限、帧头协议版本（[`decode_header`] 对不受支持版本返回 protocol
+/// 错误，不静默放行）、消息类型必须为 `ClusterConfig`，以及载荷语义
+/// （[`ClusterConfig::validate`]）。
+pub async fn recv_cluster_config<R: AsyncRead + Unpin>(reader: &mut R) -> Result<ClusterConfig> {
+    let total_len = reader.read_u32().await? as usize;
+    if total_len < MESSAGE_HEADER_LEN || total_len > MAX_MESSAGE_SIZE + MESSAGE_HEADER_LEN {
+        return Err(SyncthingError::protocol(format!(
+            "invalid ClusterConfig frame length: {}",
+            total_len
+        )));
+    }
+    let mut buf = vec![0u8; total_len];
+    reader.read_exact(&mut buf).await?;
+
+    let (version, msg_type) = decode_header([buf[0], buf[1]])?;
+    if msg_type != MessageType::ClusterConfig {
+        return Err(SyncthingError::protocol(format!(
+            "expected ClusterConfig, got {:?}",
+            msg_type
+        )));
+    }
+    let config: ClusterConfig = decode_message(&buf[MESSAGE_HEADER_LEN..])?;
+    config.validate()?;
+
+    info!(
+        "ClusterConfig received (version {}): {} folder(s), secondary={}",
+        version,
+        config.folders.len(),
+        config.secondary
+    );
+    Ok(config)
+}
+
+/// 与对端交换 ClusterConfig：发送我方配置，随后接收对端配置（K10）。
+pub async fn exchange_cluster_config<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    our_config: &ClusterConfig,
+) -> Result<ClusterConfig> {
+    send_cluster_config(stream, our_config).await?;
+    let their_config = recv_cluster_config(stream).await?;
+
+    info!(
+        "ClusterConfig exchange complete: {} local folder(s), {} remote folder(s)",
+        our_config.folders.len(),
+        their_config.folders.len()
+    );
+    Ok(their_config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::{Ping, WireDevice, WireFolder};
 
     #[tokio::test]
     async fn test_hello_roundtrip() {
@@ -277,6 +369,121 @@ mod tests {
     fn test_magic_constants() {
         assert_eq!(HELLO_MAGIC, 0x2EA7D90B);
         assert_eq!(MAX_HELLO_SIZE, 1024);
+    }
+
+    // ---- K10/K11: ClusterConfig 交换 ----
+
+    fn sample_config(name: &str) -> ClusterConfig {
+        ClusterConfig {
+            folders: vec![WireFolder {
+                id: format!("folder-{}", name),
+                label: name.to_string(),
+                r#type: 0, // SendReceive
+                stop_reason: 0, // Running
+                devices: vec![WireDevice {
+                    id: vec![0x22; 32],
+                    name: name.to_string(),
+                    addresses: vec!["dynamic".to_string()],
+                    compression: 0, // Metadata
+                    cert_name: String::new(),
+                    max_sequence: 0,
+                    introducer: false,
+                    index_id: 0,
+                    skip_introduction_removals: false,
+                    encryption_password_token: Vec::new(),
+                }],
+            }],
+            secondary: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_exchange_cluster_config_roundtrip() {
+        let (mut alice, mut bob) = tokio::io::duplex(4096);
+        let alice_cc = sample_config("alice");
+        let bob_cc = sample_config("bob");
+
+        let bob_handle = tokio::spawn(async move {
+            recv_cluster_config(&mut bob).await.unwrap();
+            send_cluster_config(&mut bob, &bob_cc).await.unwrap();
+        });
+
+        // exchange：先发后收，与 bob 的先收后发对称
+        let received = exchange_cluster_config(&mut alice, &alice_cc)
+            .await
+            .expect("cluster config exchange should succeed");
+        assert_eq!(received.folders.len(), 1);
+        assert_eq!(received.folders[0].id, "folder-bob");
+        bob_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_recv_cluster_config_rejects_unsupported_version() {
+        // K11：手工构造 version=2 的 ClusterConfig 帧，必须被明确拒绝而非静默放行
+        let payload = encode_message(&sample_config("bad")).unwrap();
+        let header = encode_header(MessageType::ClusterConfig, 2);
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&((header.len() + payload.len()) as u32).to_be_bytes());
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(&payload);
+
+        let err = recv_cluster_config(&mut &buf[..])
+            .await
+            .expect_err("version 2 frame must be rejected")
+            .to_string();
+        assert!(err.contains("unsupported BEP protocol version"), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn test_recv_cluster_config_rejects_wrong_type() {
+        // 帧头类型不是 ClusterConfig 时必须报错
+        let payload = encode_message(&Ping::new(1)).unwrap();
+        let header = encode_header(MessageType::Ping, BEP_VERSION);
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&((header.len() + payload.len()) as u32).to_be_bytes());
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(&payload);
+
+        let err = recv_cluster_config(&mut &buf[..])
+            .await
+            .expect_err("Ping frame must be rejected")
+            .to_string();
+        assert!(err.contains("expected ClusterConfig"), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn test_send_cluster_config_validates_payload() {
+        // 载荷校验失败时不得向流上写出任何字节
+        let mut cc = sample_config("broken");
+        cc.folders[0].devices[0].id = vec![0x33; 16]; // device id 长度非法
+        let mut buf: Vec<u8> = Vec::new();
+        let err = send_cluster_config(&mut buf, &cc)
+            .await
+            .expect_err("invalid device id must be rejected")
+            .to_string();
+        assert!(err.contains("device id must be 32 bytes"), "{}", err);
+        assert!(buf.is_empty(), "no bytes may be written on validation failure");
+    }
+
+    #[tokio::test]
+    async fn test_recv_cluster_config_rejects_bad_frame_length() {
+        // 帧长上限（MAX_MESSAGE_SIZE + header）之外的长度必须拒绝
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&((MAX_MESSAGE_SIZE + MESSAGE_HEADER_LEN + 1) as u32).to_be_bytes());
+        let err = recv_cluster_config(&mut &buf[..])
+            .await
+            .expect_err("oversized frame length must be rejected")
+            .to_string();
+        assert!(err.contains("invalid ClusterConfig frame length"), "{}", err);
+
+        // 帧长小于 header 长度同样非法
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        let err = recv_cluster_config(&mut &buf[..])
+            .await
+            .expect_err("short frame length must be rejected")
+            .to_string();
+        assert!(err.contains("invalid ClusterConfig frame length"), "{}", err);
     }
 
     /// Integration test using an in-memory duplex pipe instead of real TCP sockets.
