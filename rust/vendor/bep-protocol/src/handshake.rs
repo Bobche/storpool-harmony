@@ -279,12 +279,12 @@ mod tests {
         assert_eq!(MAX_HELLO_SIZE, 1024);
     }
 
-    /// Integration test using MemoryPipe instead of real TCP sockets.
+    /// Integration test using an in-memory duplex pipe instead of real TCP sockets.
     #[tokio::test]
     async fn test_hello_over_memory_pipe() {
-        use syncthing_test_utils::memory_pipe_pair;
-
-        let (mut alice, mut bob) = memory_pipe_pair(1024);
+        // 注：原 `syncthing_test_utils::memory_pipe_pair` 未随 vendor 迁入本仓（该 crate
+        // 不存在，导致 --tests 无法编译）。改用 tokio 自带的全双工内存管道，语义等价。
+        let (mut alice, mut bob) = tokio::io::duplex(1024);
 
         let alice_hello = Hello {
             device_name: "alice".to_string(),
