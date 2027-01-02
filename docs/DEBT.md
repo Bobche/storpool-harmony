@@ -194,3 +194,10 @@ git ls-tree -r --name-only origin/main -- rust/vendor/bep-protocol
   `parentId`/`sha256Override`）。**故意不纳入生产契约**——Go 控制面无须实现。
   `docs/openapi.yaml` 的 `info.description` 与 `tools/contract_check.py` 头部注释
   均已标注；`contract_check.py` 末尾仍以「mock 约定端点」固定用例校验其行为（6 条）。
+
+- **Windows 模拟器环境的坑（环境类，非代码债）**：Hyper-V 开启后 WinNAT 会把
+  8703–8902 列为排除端口，hdc 默认 8710 与 mock server 的 8765 都绑不上；
+  解法（换端口/停止 winnat/开 SVM 等）已记入 `e2e/release_check.md` §5.1。
+- **`devecocli emulator list` 找不到本机已部署的 `StorPoolPhone`**：`Emulator.exe -list`
+  能看到。导致 `e2e/e2e.py` 的自动拉起模拟器失败，需手动起实例并 `hdc tconn`。
+  属于工具链差异，未改代码（若要兼容需在 `try_start_emulator()` 里加回退）。

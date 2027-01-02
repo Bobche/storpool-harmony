@@ -80,6 +80,29 @@ soak 冒烟阶段 A hb 1→9、阶段 B 2/2 自愈、pid 0 变化、泄漏判定
 - e2e/soak.py 不带 `--skip-build` 时默认构建 debug——release 验证必须显式
   `--skip-build --hap <release产物>`
 
+### 5.1 Windows 模拟器环境坑（阿拾实测 2027-01-02）
+
+> 环境：AMD Ryzen 5 5500 + Win11，DevEco Studio 6.1（HarmonyOS 6.1.1 / API 24），
+> 模拟器实例 `StorPoolPhone`（`%LOCALAPPDATA%\Huawei\Emulator\deployed\StorPoolPhone`）。
+> 按顺序全部解决后，`--phase device` 跑通：28 PASS / 0 FAIL / 0 BLOCKED / 1 SKIP（102s；
+> 报告 `e2e/logs/e2e_emu_device.json`，不入库）。
+
+| # | 现象 | 根因 | 解法 |
+|---|------|------|------|
+| 1 | `Emulator.exe -start <name>` 无窗口、无日志，进程空转 | 模拟器许可证未接受（控制台等 y/N） | 在 `%LOCALAPPDATA%\Huawei\DevEco Studio\tools\emulator` 下执行 `Emulator.exe -license accept` |
+| 2 | 模拟器不起 qemu，旧日志里 `Hyper-V not enabled.` | BIOS 未开 AMD SVM（`systeminfo` 显示「固件中已启用虚拟化: 否」），另 Windows 功能 `HypervisorPlatform` 未启用 | BIOS 开 SVM Mode → 管理员 `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All` → 重启；确认 `(Get-CimInstance Win32_ComputerSystem).HypervisorPresent` 为 True |
+| 3 | `hdc list targets` 一直 `[Empty]`；hdc 日志 `uv_tcp_bind -4092 permission denied` / `SetTCPListen failed` | Hyper-V 打开后 WinNAT 把 **8703–8902** 列为排除端口，hdc 默认 8710 落在其中绑不上 | 换端口：`OHOS_HDC_SERVER_PORT=18710`（hdc 服务端，环境变量名不是 HDC_SERVER_PORT）；模拟器侧 `config.ini` 的 `hw.hdc.port=12310` + `Emulator.exe -start StorPoolPhone -hdcPort 12310`（要求 10000–16555）；再 `hdc tconn 127.0.0.1:12310` |
+| 4 | mock server 起不来 `PermissionError: [WinError 10013]`，e2e 的 `server 启动（device 阶段）` FAIL | 8765 同样在 8703–8902 排除区间内 | 管理员 `net stop winnat` 释放区间（跑完再 `net start winnat`；实测重启后区间未再回来）；e2e 把端口写死 8765，改端口需改 `e2e/e2e.py:58` |
+| 5 | 启动模拟器的 exec 一结束，模拟器就被收掉 | 进程随前台 exec 会话结束 | 模拟器以后台常驻方式启动（openclaw exec `background=true`：`Start-Process Emulator.exe -start … -PassThru; $p.WaitForExit()`） |
+
+其它注意：
+- 改写 `config.ini` **不能带 BOM**（PowerShell `Set-Content` 会加 BOM）；用
+  `[IO.File]::WriteAllText(path, text, [Text.UTF8Encoding]::new($false))`。
+- 模拟器自己暴露 hdc 端口（r6 时 `--serial` 就是 `127.0.0.1:5555`），e2e 的
+  `--serial` 要填 `hdc list targets` 显示的那个 `127.0.0.1:<hdcPort>`。
+- `-start` 后约 15–20s 端口才 listen、~40s guest 启动完成，`hdc tconn` 要等端口起来再执行。
+- `devecocli emulator list` 在本机找不到该实例（迁就 `Emulator.exe -list`），自动拉起模拟器会失败，需手动起实例。
+
 ---
 
 # 第二部分 · 回归检查表（C-2）
@@ -273,6 +296,11 @@ python mock-control-plane/selftest.py 8765          # S1-27
 
 # 有设备（模拟器/真机）
 python e2e/e2e.py --phase all --skip-build          # E1-18 + H1-11
+
+# Windows 模拟器（WinNAT 排除端口坑见 §5.1）
+# 管理员 PowerShell，必要时先释放排除端口：net stop winnat
+$env:OHOS_HDC_SERVER_PORT = '18710'                 # hdc 服务端端口（默认 8710 可能被排除）
+python e2e/e2e.py --phase device --skip-build --serial 127.0.0.1:12310
 
 # Rust 测试（需 Rust 工具链）
 cargo test -p bep-protocol                          # K13
