@@ -55,11 +55,11 @@
 
 ### Required for BEP v1 Compliance
 - [ ] **LZ4 Compression** - Messages should support LZ4 compression
-- [ ] **Message Pipelining** - Allow multiple in-flight requests
+- [x] **Message Pipelining** - Allow multiple in-flight requests — implemented 2027-01-02: connection read/write half-split (`read_half`/`write_half`, `connection.rs:50-52`), shared reader dispatches by message id via `PendingRegistry`; `await_pong`/`await_response` now pure oneshot wait (no racing on bytes); new `take_unconsumed_frame`/`unconsumed_frame_count` for business frames; 3 pipeline tests (`connection.rs`). Commit `5084b98`, merged `d58b036`. Crate tests: 46 passed (27 prior + K7/K10/K11 additions).
 - [x] **Proper Request Matching** - Match responses to requests correctly — implemented 2027-01-02: `PendingRegistry` (`connection.rs:81`) maps message id → oneshot waiter; entries are removed on completion, `send_request` timeout, or connection close (`Drop`), preventing mismatched responses and leaks (commit `dd02936`, merged `20b335e`). Unit tests: 27 total in the crate (`messages/tests.rs` 12 + `connection.rs` 8 + `handshake.rs` 7), 27 passed.
 - [x] **Ping/Pong Keepalive** - Connection keepalive mechanism — implemented 2027-01-02: inbound Ping auto-replies a same-id Pong (new `MessageType::Pong = 8`); outbound `send_ping(timeout)` / `keepalive()` / `is_keepalive_expired()` (`connection.rs:510/:633/:643`), defaults 10 s response timeout / 30 s interval; new `Ping{id}` payload plus frame helpers `encode_header`/`decode_header` (`messages/mod.rs:410/:419`). Same commit `dd02936` / merge `20b335e`; counted in the 27 passed above.
-- [ ] **ClusterConfig Handling** - Full cluster config exchange
-- [ ] **Protocol Version Negotiation** - Verify BEP version compatibility
+- [x] **ClusterConfig Handling** - Full cluster config exchange — implemented 2027-01-02: `ClusterConfig::validate`, `send_cluster_config`/`recv_cluster_config`/`exchange_cluster_config` in `handshake.rs`; frame length + version check with `MAX_MESSAGE_SIZE` guard; commit `83b5016`, merged `7d01c63`.
+- [x] **Protocol Version Negotiation** - Verify BEP version compatibility — implemented 2027-01-02: `SUPPORTED_BEP_VERSIONS`/`check_protocol_version`/`negotiate_protocol_version` in `messages/mod.rs`; `decode_header` rejects unsupported versions (not silent pass-through); version negotiation tests in `messages/tests.rs`; commit `83b5016`, merged `7d01c63`.
 
 ### Performance Optimizations
 - [ ] **Zero-copy decoding** - Reduce memory copies
@@ -69,7 +69,7 @@
 ### Security Hardening
 - [ ] **Certificate pinning** - Verify known devices
 - [ ] **Rate limiting** - Prevent DoS attacks
-- [ ] **Message size limits** - Enforce stricter limits
+- [x] **Message size limits** - Enforce stricter limits — `MAX_MESSAGE_SIZE = 500 KiB` (`messages/mod.rs:471`) enforced in both `read_frame` (`connection.rs:211`) and `write_frame` (`connection.rs:187`), plus `send_cluster_config`/`recv_cluster_config` (`handshake.rs:179/:206`); oversized frames rejected with protocol error. Verified 2027-01-02.
 
 ## Known Bugs
 
@@ -114,7 +114,7 @@
 5. [ ] Verify protocol compliance
 
 ### Medium Priority
-1. [ ] Add message pipelining
+1. [x] Add message pipelining — read/write half-split + shared reader dispatch, see Missing Features (2027-01-02, commit `5084b98` / merge `d58b036`)
 2. [x] Implement keepalive (ping/pong) — `send_ping`/`keepalive`/auto-Pong, see Missing Features (2027-01-02, commit `dd02936` / merge `20b335e`)
 3. [ ] Add proper error recovery
 4. [ ] Improve logging and diagnostics
