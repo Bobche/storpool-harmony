@@ -109,9 +109,10 @@ soak 冒烟阶段 A hb 1→9、阶段 B 2/2 自愈、pid 0 变化、泄漏判定
 
 > 基线 main @ f934766。预期结果列为 2026-01-02 在本机实测输出（Python 3.12.10）。
 
-## 6. 协议层自检（selftest，27 用例）
+## 6. 协议层自检（selftest，40 用例）
 
 > 来源: [S] `mock-control-plane/selftest.py`
+> 基线更新：round 12（A-11，`1a65fb3` / 合并 `70373cb`）后 selftest 用例 27 → 40；下表 1–27 为既有用例，28–40 为 A-11 新增。
 
 | # | 检查项 | 判定命令 | 预期结果（实测 PASS 行前缀） | 来源 |
 |---|--------|----------|------------------------------|------|
@@ -142,13 +143,26 @@ soak 冒烟阶段 A hb 1→9、阶段 B 2/2 自愈、pid 0 变化、泄漏判定
 | 25 | register 缺 deviceName → 400 + error body | 同上 | `[PASS] 缺 deviceName → 400 + error body` | [S] |
 | 26 | register 缺 platform → 400 | 同上 | `[PASS] 缺 platform → 400` | [S] |
 | 27 | register 空 deviceName → 400 | 同上 | `[PASS] 空 deviceName → 400` | [S] |
+| 28 | heartbeat 正例 → 200 + status ok | 同上 | `[PASS] heartbeat 正例 200 + status ok` | [S] |
+| 29 | heartbeat deviceId 不匹配 → 401 | 同上 | `[PASS] heartbeat deviceId 不匹配 → 401` | [S] |
+| 30 | /data 无 token → 401 + ErrorResponse | 同上 | `[PASS] /data 无 token → 401 + ErrorResponse` | [S] |
+| 31 | 全量拉取不携带 deleted 字段 | 同上 | `[PASS] 全量拉取不携带 deleted 字段` | [S] |
+| 32 | 回退后旧游标增量 → version<since 且 0 节点 | 同上 | `[PASS] 回退后旧游标增量 → version<since 且 0 节点` | [S] |
+| 33 | 增量仅返回 version>since 的节点 | 同上 | `[PASS] 增量仅返回 version>since 的节点` | [S] |
+| 34 | 墓碑绑定推进版本且仅增量携带 | 同上 | `[PASS] 墓碑绑定推进版本且仅增量携带` | [S] |
+| 35 | since 非整数 → 400 且服务不崩 | 同上 | `[PASS] since 非整数 → 400 且服务不崩` | [S] |
+| 36 | delete 缺 id → 400 + ErrorResponse | 同上 | `[PASS] delete 缺 id → 400 + ErrorResponse` | [S] |
+| 37 | delete id 非整数 → 400 | 同上 | `[PASS] delete id 非整数 → 400` | [S] |
+| 38 | rollback 缺 version → 400 不隐式回退 | 同上 | `[PASS] rollback 缺 version → 400 不隐式回退` | [S] |
+| 39 | rollback version 非整数 → 400 | 同上 | `[PASS] rollback version 非整数 → 400` | [S] |
+| 40 | /data 404/400 错误体含 serverTime | 同上 | `[PASS] /data 404/400 错误体含 serverTime` | [S] |
 
 **汇总命令**: 先启 server 再跑 selftest（selftest 需连 8765 端口的 mock server）
 ```bash
 python mock-control-plane/server.py 8765 &      # 或另开终端
 python mock-control-plane/selftest.py 8765
 ```
-**预期**: `结果：27 passed, 0 failed`，退出码 0
+**预期**: `结果：40 passed, 0 failed`，退出码 0（round 12 A-11 后实测：40 passed / 0 failed）
 
 ---
 
@@ -163,8 +177,8 @@ python mock-control-plane/selftest.py 8765
 | # | 检查项 | 预期结果 | 备注 |
 |---|--------|----------|------|
 | E1 | server 启动（http 阶段） | `[✅ PASS] server 启动（http 阶段）` | [E] |
-| E2 | 协议层自检 | `[✅ PASS] 协议层自检（selftest.py 27 用例）` | ✅ 已修复（9bce11b）：`SELFTEST_CASES = 27`，`--phase http` 退出码随 http_ok 判定，实测 exit=0 |
-| E2b | `--phase http` 退出码修复验证（9bce11b） | `python e2e/e2e.py --phase http` → `2 passed / 0 failed`，退出码 0 | 修复提交 `9bce11b`（合并 `9294483`）；原因：`main()` 曾对 http 模式误置 `device_ok=False`，现仅在 http_ok 为假时置 False |
+| E2 | 协议层自检 | `[✅ PASS] 协议层自检（selftest.py 27 用例）` | ⚠️ **round 12 后口径失配**：`e2e/e2e.py:63` 的 `SELFTEST_CASES` 仍为 27，而 selftest 已 40 条（判定式 `passed == SELFTEST_CASES`，`e2e/e2e.py:225`）→ 实测 `--phase http` 为 `1 passed / 1 failed`、exit=1；待 `e2e/e2e.py` 同步为 40 |
+| E2b | `--phase http` 退出码修复验证（9bce11b） | `python e2e/e2e.py --phase http` → `2 passed / 0 failed`，退出码 0 | 修复提交 `9bce11b`（合并 `9294483`）；原因：`main()` 曾对 http 模式误置 `device_ok=False`，现仅在 http_ok 为假时置 False。**round 12 后现状为 `1 passed / 1 failed`、exit=1**（因 SELFTEST_CASES 未随 selftest 40 条同步，见 E2） |
 
 ### 7.2 阶段 device — 构建/安装/启动
 
@@ -223,10 +237,10 @@ python mock-control-plane/selftest.py 8765
 
 | # | 检查项 | 判定命令 | 预期结果 | 来源 |
 |---|--------|----------|----------|------|
-| C1 | OpenAPI 契约一致性检查 | `python tools/contract_check.py` | `汇总: 27 PASS / 0 FAIL / 27 TOTAL`，退出码 0 | [C] |
+| C1 | OpenAPI 契约一致性检查 | `python tools/contract_check.py` | `汇总: 34 PASS / 0 FAIL / 34 TOTAL`，退出码 0 | [C] |
 | C2 | build.sh --check 子命令 | `bash build.sh --check` | 退出码 0（main 已有 `--check`，透传 contract_check.py 退出码） | [C] |
 
-**说明**: 覆盖 `docs/openapi.yaml` 8 条路径（register/heartbeat/devices/namespace/data/delete/rollback/health），逐端点正/负例共 27 项（含 mock 约定端点 `POST /admin/namespace/add-file` 6 项，该端点故意不纳入生产契约）。
+**说明**: 覆盖 `docs/openapi.yaml` 8 条路径（register/heartbeat/devices/namespace/data/delete/rollback/health），逐端点正/负例共 34 项（含 mock 约定端点 `POST /admin/namespace/add-file` 6 项，该端点故意不纳入生产契约）。round 12（A-11 `1a65fb3` / 合并 `70373cb`）后实测为 `汇总: 34 PASS / 0 FAIL / 34 TOTAL`（用例数由 27 → 34，新增 7 条 `since`/`id`/`version` 参数校验与 `/data` 错误体 `serverTime` 断言）。
 
 ---
 
@@ -279,8 +293,8 @@ python mock-control-plane/selftest.py 8765
 
 | # | 检查项 | 判定命令 | 预期结果 |
 |---|--------|----------|----------|
-| K13 | bep-protocol 单元测试 | `cargo test -p bep-protocol` | 单元/roundtrip + Hello + TLS handshake + wire_compat（10 项）全通过 |
-| K14 | 集成测试 | 无自动化 | 需 Syncthing 对端环境 |
+| K13 | bep-protocol 单元测试 | `cargo test -p bep-protocol` | 58 单元（`messages/tests.rs` 23 + `connection.rs` 18 + `handshake.rs` 17）全通过；合并后 58 + 9 集成 = 67 passed |
+| K14 | 集成测试 | `cargo test -p bep-protocol`（含 `tests/integration_loopback.rs`） | 已有 9 条 loopback TCP 集成用例（round 12，`81f7c5a` / 合并 `219e3dc`）；**真实 Syncthing 对端环境仍缺** |
 
 ---
 
@@ -293,7 +307,7 @@ python tools/contract_check.py                      # C1（自启 server）
 bash build.sh --check                               # C2
 # selftest 需先起 server：
 python mock-control-plane/server.py 8765 &
-python mock-control-plane/selftest.py 8765          # S1-27
+python mock-control-plane/selftest.py 8765          # S1-40
 
 # 有设备（模拟器/真机）
 python e2e/e2e.py --phase all --skip-build          # E1-18 + H1-11
@@ -313,15 +327,17 @@ cargo test -p bep-protocol                          # K13
 
 | 事实 | 位置 |
 |------|------|
-| `SELFTEST_CASES = 24` | `e2e/e2e.py:63` |
+| `SELFTEST_CASES = 27`（应为 40，见下注） | `e2e/e2e.py:63` |
 | `passed == SELFTEST_CASES` 判定 | `e2e/e2e.py:225` |
-| selftest 汇总打印 `结果：27 passed, 0 failed` | `mock-control-plane/selftest.py:285` |
-| selftest 实际 `check()` 调用 27 次 | `mock-control-plane/selftest.py` |
+| selftest 汇总打印 `结果：40 passed, 0 failed` | `mock-control-plane/selftest.py:426` |
+| selftest 实际 `check()` 调用 40 次 | `mock-control-plane/selftest.py` |
 | heal401 `--run-slow` 开关 | `e2e/e2e.py:507` / `e2e/heal401.py:197` |
 
 > **✅ 已修复（2027-01-02，9bce11b）**：`SELFTEST_CASES` 已改为 27，且 `main()` 修正 `--phase http` 退出码口径（仅在 `http_ok` 为假时置 `device_ok=False`）。
 > `python e2e/e2e.py --phase http` 现为 `2 passed / 0 failed`、退出码 0；合并提交 `9294483`，现 `origin/main` HEAD。
 > 修复前（历史）：`[❌ FAIL] 协议层自检（selftest.py 24 用例）— 结果：27 passed, 0 failed`，exit=1。
+>
+> **⚠️ round 12 现状（2027-01-02，A-11 `1a65fb3` / 合并 `70373cb`）**：selftest 用例 27 → 40（`check(` 调用 40 处），但 `e2e/e2e.py:63` 的 `SELFTEST_CASES` 仍为 27，判定式 `passed == SELFTEST_CASES` 不成立 —— 实测 `python e2e/e2e.py --phase http` → `1 passed / 1 failed`（`[❌ FAIL] 协议层自检（selftest.py 27 用例）— 结果：40 passed, 0 failed`），退出码 1。待 `e2e/e2e.py` 同步为 40（C-11 为文档同步任务，未改代码）。
 
 ## 附录 B：分支/能力对照
 
@@ -339,6 +355,7 @@ cargo test -p bep-protocol                          # K13
 
 > **2027-01-02 当前状态更新**（上表为 f934766 基线快照，保留不动）：
 > - `build.sh --doctor`：✅ 已移植入 main（自 `feat/build-doctor` 5dd2d65 的 `doctor()`，未合并其分支）
-> - `tools/contract_check.py`：✅ 27 PASS / 0 FAIL
-> - `SELFTEST_CASES`：✅ 已修（`9bce11b` → 27，合并 `9294483`）；`--phase http` 现 exit=0
+> - `tools/contract_check.py`：✅ 34 PASS / 0 FAIL（round 12 A-11 后实测；此前 27 PASS / 0 FAIL）
+> - `SELFTEST_CASES`：⚠️ round 12 后再次失配——selftest 已 40 条（A-11 `1a65fb3`），`e2e/e2e.py:63` 仍为 27，`--phase http` 实测 `1 passed / 1 failed`、exit=1；待同步为 40（此前由 `9bce11b` → 27，合并 `9294483`）
 > - `feat/contract-protocol-cases`：未合并，已移植其 2 条断言（开放 Range、sha256/ETag 交叉核对）
+> - `bep-protocol` 测试：✅ round 12 后 58 单元 + 9 集成 = 67 passed（新增 `tests/integration_loopback.rs`，`81f7c5a` / 合并 `219e3dc`）

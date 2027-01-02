@@ -83,12 +83,13 @@
 - [x] Basic encode/decode roundtrip tests
 - [x] Hello message tests
 - [x] TLS handshake tests
-- [ ] Integration tests (missing)
+- [x] Integration tests — implemented 2027-01-02: `tests/integration_loopback.rs` (648 lines, 9 `#[tokio::test]` cases) drives the real handshake + frame I/O over local loopback TCP / tokio duplex — Hello exchange, bidirectional Ping/Pong, old/unexpected magic rejection, out-of-order pipeline matching by message id, pipeline timeout isolation, ClusterConfig exchange + validation negatives, K17 inbound rate-limit flood. Commit `81f7c5a`, merged `219e3dc`.
 - [x] [wire_compat.rs](tests/wire_compat.rs) — 10 protocol conformance tests (2026-06-03)
 - [ ] Compatibility tests with Syncthing (missing)
-- [x] **Total**: 58 `#[test]`/`#[tokio::test]` (`cargo test -p bep-protocol` 58 passed, 2027-01-02; baseline 27 + K7/K10/K11 +19 + K12/K17 +7 + K16 +5)
+- [x] **Total**: 58 unit `#[test]`/`#[tokio::test]` (`cargo test -p bep-protocol` 58 passed, 2027-01-02; baseline 27 + K7/K10/K11 +19 + K12/K17 +7 + K16 +5) + 9 integration tests in `tests/integration_loopback.rs` = **67 passed, 0 failed** after merge `219e3dc` (round 12)
 
 ### Integration Tests Needed
+> Loopback-level integration is covered by `tests/integration_loopback.rs` (9 cases, commit `81f7c5a` / merged `219e3dc`): Hello exchange, bidirectional Ping/Pong, old/unexpected magic rejection, out-of-order pipeline matching by message id, pipeline timeout isolation, ClusterConfig exchange + validation negatives, K17 inbound rate-limit flood. The real-Syncthing interop items below remain open — the loopback peer is a hand-written BEP frame helper, not Syncthing.
 1. Connect to real Syncthing instance
 2. Perform full index exchange
 3. Request and receive blocks
@@ -112,7 +113,7 @@
 1. [x] Implement proper protobuf encoding (use `prost`) — Hello now uses prost::Message derive (2026-06-02)
 2. [x] Add LZ4 compression support — write side compression added in syncthing-net connection I/O (2026-06-02)
 3. [x] Fix request/response matching — via `PendingRegistry`, see Missing Features (2027-01-02, commit `dd02936` / merge `20b335e`)
-4. [ ] Add integration tests with real Syncthing
+4. [ ] Add integration tests with real Syncthing — loopback integration added 2027-01-02 (`tests/integration_loopback.rs`, 9 cases, commit `81f7c5a` / merged `219e3dc`); real-Syncthing interop still open
 5. [ ] Verify protocol compliance
 
 ### Medium Priority
