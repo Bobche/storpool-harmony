@@ -181,5 +181,16 @@ git ls-tree -r --name-only origin/main -- rust/vendor/bep-protocol
 
 - `python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`
 - `python e2e/e2e.py --phase http` → FAIL（原因即第 2 节 `SELFTEST_CASES = 24`），exit=1
-- `python tools/contract_check.py` → `汇总: 25 PASS / 0 FAIL / 25 TOTAL`
-  （B-3 合并入 main 后由 15 条扩到 25 条：新增 `POST /admin/namespace/add-file` 6 条、`/data/{nodeId}` 的 416/400/404 与三处 401 错误体结构校验）
+- `python tools/contract_check.py` → `汇总: 27 PASS / 0 FAIL / 27 TOTAL`
+  （B-3 合并入 main 后由 15 条扩到 25 条：新增 `POST /admin/namespace/add-file` 6 条、`/data/{nodeId}` 的 416/400/404 与三处 401 错误体结构校验；
+  随后又移植了未合并分支 `feat/contract-protocol-cases` 的 2 条断言：开放 Range `bytes=0-` 到文件尾、sha256/ETag 与 `/namespace` 元数据交叉核对 → 27 条）
+
+---
+
+## 九、非债务的已知差异（有意为之，不计入统计）
+
+- **`POST /admin/namespace/add-file` 不在 `docs/openapi.yaml` 中**：该端点只在
+  `mock-control-plane/server.py` 实现，供契约测试注入节点用（参数 `name`/`size`/
+  `parentId`/`sha256Override`）。**故意不纳入生产契约**——Go 控制面无须实现。
+  `docs/openapi.yaml` 的 `info.description` 与 `tools/contract_check.py` 头部注释
+  均已标注；`contract_check.py` 末尾仍以「mock 约定端点」固定用例校验其行为（6 条）。

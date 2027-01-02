@@ -38,6 +38,8 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 | P2-6 | arkts 观察项深挖：判定门参数化 + 静置阶段 + 三 run 定性 `warmup_converged` | `e472a5a` | `e2e/soak.py` | 已入 main |
 | P2-7 | release 构建全链路验证规程（clean 构建/双 ABI 核验/三场景 e2e） | `eaaf46a` | `e2e/release_check.md` | 已入 main |
 | P2-8 | heal401 锚定审计（`wait_for` 存在性等待安全前提注记；结论：无隐患，不改断言） | `fa5c176` | `e2e/e2e.py` | 已入 main |
+| P2-5（移植） | `build.sh --doctor` 三机环境自诊断（移植 `5dd2d65` 的 `doctor()`，该分支不合并） | `2fb0cf1` | `build.sh` | 已入 main |
+| P2-4（移植） | 契约用例 25 → 27：开放 Range 到文件尾、sha256/ETag 与 `/namespace` 交叉核对（移植 `904d692` 的 2 条断言，该分支不合并） | `325ede2` | `tools/contract_check.py` | 已入 main |
 
 补充（无任务号，但属于同一批提交，供核对）：`8c02ad2`（NAPI sha256 0 字节 ArrayBuffer UB）、`c076a59`（ArkTS `throw err` → `throw new Error()`）、`b8fa9d1`（mock register 必填校验 `required=[deviceName, platform]`）、`a1e354e`（H4 边界用例入库，selftest 用例 19–24）、`6267162`（`SELFTEST_CASES` 18→24）、`2640863`（P0-1b 收敛补丁 + NamespaceStore sha256 列迁移）。
 
@@ -51,15 +53,18 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 | P1-11 | 仅 `e2e/soak.py:13` 文档字符串提到「任务指令要求先闭环 P1-11 再跑本脚本」，无定义与落地 | 无定义（待裁决） |
 | P1-12 | `git log --all` 0 命中；受控文件 0 命中 | 无定义（待裁决） |
 | P2-1 | `git log --all` 0 命中；受控文件 0 命中 | 无定义（待裁决） |
-| P2-4 | 仅有未合并分支 `origin/feat/contract-protocol-cases`（`904d692`，round 6）标题自称 P2-4；`main` 无此号 | 未入 main（待裁决是否合并） |
-| P2-5 | 仅有未合并分支 `origin/feat/build-doctor`（`5dd2d65`，round 6，`build.sh --doctor`）；`main` 无此号 | 未入 main（待裁决是否合并） |
+| P2-4 | 仅未合并分支 `origin/feat/contract-protocol-cases`（`904d692`，round 6）标题自称 P2-4；**2027-01-02 裁决：不合并**（4 条 selftest 用例 main 已有、其余与 B-3 重叠）；main 仍缺的 2 条断言（开放 Range `bytes=0-` 到文件尾、sha256/ETag 与 `/namespace` 元数据交叉核对）已移植入 `tools/contract_check.py` | 已裁决（不合并，已移植） |
+| P2-5 | 仅未合并分支 `origin/feat/build-doctor`（`5dd2d65`，round 6，`build.sh --doctor`）；**2027-01-02 裁决：不合并**（该分支 CRLF、与 main 全文件冲突且会回退 B-1）；`doctor()` 已移植入 main `build.sh` 并修正两处移植缺陷 | 已裁决（不合并，已移植） |
 | P2-9 | 仅 `e2e/release_check.md:38` 提到「真机/送审需签名（P2-9 AGC 链路）」；无对应提交与实现 | 无定义（待裁决） |
 
 > 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
 
-## 3. 提交一览（`origin/main`，59 条，按时间倒序）
+## 3. 提交一览（`origin/main`，62 条，按时间倒序；截至 `325ede2`，本文档提交自身不列入）
 
 ```
+325ede2 2027-01-02 test(contract): 补 2 条契约用例（开放 Range 到文件尾、sha256/ETag 元数据交叉核对）
+2fb0cf1 2027-01-02 feat(build): 移植三机环境自诊断 --doctor（源自 feat/build-doctor 5dd2d65）
+2aafe4e 2027-01-02 docs(tasks): 合并后同步台账与债务清单的实测记录
 94c0cb1 2027-01-02 Merge branch 'docs/debt'
 806b808 2027-01-02 Merge branch 'docs/release-checklist'
 d1ecdfd 2027-01-02 Merge branch 'docs/architecture'
@@ -79,7 +84,7 @@ cedb8a8 2026-12-22 chore: .security/ 入 .gitignore——CodeArts 本地安全�
 8c83fab 2026-12-22 merge: feat/e2e-soak——P1-13 长稳 soak（586 行）+ P2-6 arkts 观察项深挖 + P2-7 release 全链路验证规程
 427a012 2026-12-22 merge: fix/e2e-heal401-anchor——P2-8 heal401 锚定审计
 add7698 2026-12-22 merge: feat/p1-7-index-split——P1-7 Index.ets 拆分（473→68 行装配壳）+ V1 状态传递修复 + P0-1b 版本回退全量重拉修正 + NamespaceStore sha256 列迁移
-beb0f81 2026-12-22 merge: feat/download-coordinator——P2-3 下载编排状态机 + P1-10 Range/sha 防御 + P2-2 build.sh --check + register 必填校验
+beb0f81 2026-12-22 merge: feat/download-coordinator——P2-3 下载编排状态机 + P1-10 Range/sha 防御 + P2-2 build.sh --check + register 必填校验（含堆叠链 mock-register-validation ⊂ build-check ⊂ net-range-sha-defense ⊂ download-coordinator）
 fa5c176 2026-10-19 docs(e2e): P2-8 heal401 锚定审计——wait_for 存在性等待安全前提注记（结论：无隐患，不改断言逻辑）
 eaaf46a 2026-10-19 docs(e2e): P2-7 release 构建全链路验证规程——clean 构建/双ABI核验/三场景 e2e 验收命令级沉淀
 e472a5a 2026-10-19 feat(e2e): P2-6 arkts 观察项深挖——判定门参数化 + 静置阶段 + 三 run 定性 warmup_converged
@@ -130,6 +135,6 @@ dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册�
 ## 4. 已知未闭环（非任务号，来自提交信息自述）
 
 - `build.sh --hap` 的 devecocli 调用参数与 1.3.0 不符 —— **B-1 已修复并合并入 main**（分支 `fix/build-hap-node-bootstrap`，原始提交 `1a1ee2d`，合并提交 `ce06008`）。
-- `build.sh --doctor` 三机自诊断 —— 仍在未合并分支 `origin/feat/build-doctor`（`5dd2d65`），未入 main。
-- 契约负例（Range/sha 面向 mock 加压）—— B-3 已在 `tools/contract_check.py` 补入并合并入 main（原始提交 `64b899e`，合并提交 `878f981`）；原 round 6 分支 `origin/feat/contract-protocol-cases`（`904d692`）仍未入 main，是否合并待裁决。
+- `build.sh --doctor` 三机自诊断 —— 已从 `origin/feat/build-doctor`（`5dd2d65`）**移植** `doctor()` 入 main 的 `build.sh`（该分支本身不合并）；本机实测 `bash build.sh --doctor` → `4 PASS / 10 INFO / 0 MISS`，报告写 `build/doctor-report.md`。
+- 契约负例（Range/sha 面向 mock 加压）—— B-3 已在 `tools/contract_check.py` 补入并合并入 main（原始提交 `64b899e`，合并提交 `878f981`）；原 round 6 分支 `origin/feat/contract-protocol-cases`（`904d692`）**已裁决不合并**，其 2 条独有断言已移植（见 §1），契约用例现 27 条。
 - P2-9 签名链路（AGC）—— 仓库内无实现，需账号材料。

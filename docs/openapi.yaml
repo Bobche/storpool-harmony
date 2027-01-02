@@ -18,6 +18,11 @@ info:
     ## 认证
     - `POST /devices/register` 和 `GET /devices` 不需要认证
     - 其他端点需要 `Authorization: Bearer <deviceToken>` 头
+
+    ## 不纳入本契约的测试专用端点
+    - `POST /admin/namespace/add-file`：仅 mock-control-plane 提供，用于契约
+      测试时注入节点；故意**不纳入**生产契约，Go 控制面无须实现
+      （详见 docs/DEBT.md「非债务的已知差异」）。
 servers:
   - url: http://localhost:8765
     description: Mock control plane (开发联调)

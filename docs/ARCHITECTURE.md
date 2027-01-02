@@ -154,9 +154,9 @@
 
 | 文件 | 行数 | 职责 |
 |------|------|------|
-| `build.sh` | 237 | Rust 双 ABI 编译 + .so 拷贝 + HAP 打包 + 契约检查；子命令 `--rust`/`--hap`/`--clean`/`--check` |
-| `tools/contract_check.py` | 561 | OpenAPI 契约一致性检查：以 `docs/openapi.yaml` 为事实源，启动 mock server 后逐端点正/负例验证；纯 stdlib YAML 解析器。实测 15 PASS / 0 FAIL |
-| `docs/openapi.yaml` | 525 | 控制面 API 单一事实源（OpenAPI 3.0.3）：8 路径 + Bearer token 安全方案 + schema |
+| `build.sh` | 559 | Rust 双 ABI 编译 + .so 拷贝 + HAP 打包 + 契约检查 + 环境自诊断；子命令 `--rust`/`--hap`/`--clean`/`--check`/`--doctor` |
+| `tools/contract_check.py` | 950 | OpenAPI 契约一致性检查：以 `docs/openapi.yaml` 为事实源，启动 mock server 后逐端点正/负例验证；纯 stdlib YAML 解析器。实测 27 PASS / 0 FAIL |
+| `docs/openapi.yaml` | 560 | 控制面 API 单一事实源（OpenAPI 3.0.3）：8 路径 + Bearer token 安全方案 + schema |
 
 ---
 
@@ -330,7 +330,7 @@ ensureRegistration() 重新注册 → 新 token 保存 → 继续心跳
 | 层级 | 文件 | 验证方式 |
 |------|------|----------|
 | **事实源** | `docs/openapi.yaml` | 手动维护 |
-| **Mock 实现** | `mock-control-plane/server.py` | `python tools/contract_check.py`（15 PASS / 0 FAIL） |
+| **Mock 实现** | `mock-control-plane/server.py` | `python tools/contract_check.py`（27 PASS / 0 FAIL） |
 | **Mock 自检** | `mock-control-plane/selftest.py` | `python mock-control-plane/selftest.py`（27 用例） |
 | **构建检查** | `build.sh --check` | 调用 `contract_check.py` 并透传退出码 |
 | **e2e 验证** | `e2e/e2e.py --phase http` | 流程编排中包含 selftest |

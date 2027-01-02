@@ -199,10 +199,10 @@ python mock-control-plane/selftest.py 8765
 
 | # | 检查项 | 判定命令 | 预期结果 | 来源 |
 |---|--------|----------|----------|------|
-| C1 | OpenAPI 契约一致性检查 | `python tools/contract_check.py` | `汇总: 15 PASS / 0 FAIL / 15 TOTAL`，退出码 0 | [C] |
+| C1 | OpenAPI 契约一致性检查 | `python tools/contract_check.py` | `汇总: 27 PASS / 0 FAIL / 27 TOTAL`，退出码 0 | [C] |
 | C2 | build.sh --check 子命令 | `bash build.sh --check` | 退出码 0（main 已有 `--check`，透传 contract_check.py 退出码） | [C] |
 
-**说明**: 覆盖 `docs/openapi.yaml` 8 条路径（register/heartbeat/devices/namespace/data/delete/rollback/health），逐端点正/负例共 15 项。
+**说明**: 覆盖 `docs/openapi.yaml` 8 条路径（register/heartbeat/devices/namespace/data/delete/rollback/health），逐端点正/负例共 27 项（含 mock 约定端点 `POST /admin/namespace/add-file` 6 项，该端点故意不纳入生产契约）。
 
 ---
 
@@ -308,3 +308,9 @@ cargo test -p bep-protocol                          # K13
 > feat/download-coordinator、feat/e2e-heal401、feat/e2e-scripts、feat/e2e-soak、feat/mock-register-validation、
 > feat/net-range-sha-defense、feat/p0-4-build、feat/p1-7-index-split、feat/rcp-session、feat/release-napi-so、
 > feat/rust-selfcontained、feat/build-sh-portability、feat/build-profile-cleanup、fix/e2e-heal401-anchor、fix/e2e-selftest24
+
+> **2027-01-02 当前状态更新**（上表为 f934766 基线快照，保留不动）：
+> - `build.sh --doctor`：✅ 已移植入 main（自 `feat/build-doctor` 5dd2d65 的 `doctor()`，未合并其分支）
+> - `tools/contract_check.py`：✅ 27 PASS / 0 FAIL
+> - `SELFTEST_CASES`：仍为 24（未修，见 `docs/DEBT.md` 第 2 节）
+> - `feat/contract-protocol-cases`：未合并，已移植其 2 条断言（开放 Range、sha256/ETag 交叉核对）
