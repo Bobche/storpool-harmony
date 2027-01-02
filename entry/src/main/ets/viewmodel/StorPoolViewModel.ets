@@ -16,6 +16,20 @@ import { common } from '@kit.AbilityKit';
 const HEARTBEAT_INTERVAL_MS = 15000;
 const SELF_HEAL_COOLDOWN_MS = 30000;
 
+// B-7：设备注册有限次指数退避重试（网络瞬时失败时避免用户手动重进页面）
+const REG_MAX_ATTEMPTS = 4;        // 最多尝试 4 次（含首次）
+const REG_BASE_BACKOFF_MS = 800;   // 首次退避 800ms，随后逐次翻倍
+const REG_MAX_BACKOFF_MS = 8000;   // 退避上限，避免等待过久
+
+/** 指数退避等待（ArkTS：Promise + setTimeout，避免阻塞 UI 线程） */
+function backoffDelay(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(() => {
+      resolve();
+    }, ms);
+  });
+}
+
 @Observed
 export class StorPoolViewModel {
   // ---- H1：设备注册与心跳 ----
@@ -41,17 +55,43 @@ export class StorPoolViewModel {
   private lastSelfHealAt: number = 0;
   // 页面生命周期内注入的 UIAbility Context（注册/自愈路径复用）
   private ctx: common.UIAbilityContext | null = null;
+  // B-7：页面销毁标记——销毁后不再写状态/启动心跳
+  private disposed: boolean = false;
+  // B-7：注册进行中标记——防止并发重复注册（连点按钮 / 自愈重入）
+  private registering: boolean = false;
 
   bindContext(ctx: common.UIAbilityContext): void {
     this.ctx = ctx;
+    // 页面（重新）挂载：清除销毁标记，允许后续注册/心跳
+    this.disposed = false;
   }
 
   // ================= H1：注册 + 心跳 =================
 
   async ensureRegistration(ctx: common.UIAbilityContext): Promise<void> {
+    // B-7：页面已销毁或已有注册在进行 → 直接返回，避免重复注册
+    if (this.disposed || this.registering) {
+      return;
+    }
+    this.registering = true;
     try {
       this.regStatus = '初始化…';
-      await this.identity.load(ctx);
+
+      // B-7：区分「身份读取失败」与「未注册」。
+      // load() 抛错代表 Asset/Preferences 读取失败，此时绝不做全新注册，
+      // 否则会把瞬时 I/O 失败误判为「未注册」而多注册一个设备身份。
+      try {
+        await this.identity.load(ctx);
+      } catch (loadErr) {
+        if (!this.disposed) {
+          this.regOk = false;
+          this.regStatus = `身份读取失败，暂不注册（请重试）: ${loadErr}`;
+        }
+        return;
+      }
+      if (this.disposed) {
+        return;
+      }
 
       if (this.identity.isRegistered()) {
         this.deviceId = this.identity.getDeviceId();
@@ -63,24 +103,64 @@ export class StorPoolViewModel {
         return;
       }
 
-      this.regStatus = '注册中…';
       // P0-2：自愈重注册时复用持久化 deviceName（clear() 有意保留），首次注册才生成新名
       let name: string = this.identity.getDeviceName();
       if (name.length === 0) {
         name = DeviceIdentity.generateDeviceName();
       }
       const client = new ControlPlaneClient(this.ctrlUrl);
-      const resp: RegisterResponse = await client.register(name, 'harmonyos');
-      await this.identity.save(resp.deviceId, resp.deviceToken, name);
-      this.deviceId = resp.deviceId;
-      this.deviceToken = resp.deviceToken;
+
+      // B-7：仅对 register 调用本身做有限次指数退避重试
+      let attempt = 0;
+      let resp: RegisterResponse | null = null;
+      while (attempt < REG_MAX_ATTEMPTS) {
+        attempt += 1;
+        if (this.disposed) {
+          return;
+        }
+        this.regStatus = `注册中…（第 ${attempt}/${REG_MAX_ATTEMPTS} 次）`;
+        try {
+          resp = await client.register(name, 'harmonyos');
+          break;
+        } catch (e) {
+          if (this.disposed) {
+            return;
+          }
+          if (attempt >= REG_MAX_ATTEMPTS) {
+            this.regOk = false;
+            this.regStatus = `注册失败: ${e}（已重试 ${attempt} 次）`;
+            return;
+          }
+          const delayMs = Math.min(REG_BASE_BACKOFF_MS * Math.pow(2, attempt - 1), REG_MAX_BACKOFF_MS);
+          this.regStatus = `注册失败，将于 ${delayMs}ms 后重试（第 ${attempt}/${REG_MAX_ATTEMPTS} 次）: ${e}`;
+          await backoffDelay(delayMs);
+        }
+      }
+      if (resp === null) {
+        return;
+      }
+      const regResp: RegisterResponse = resp;
+      // 服务端已建身份：此后的 save 失败不可再重试 register，否则会多注册一个设备
+      try {
+        await this.identity.save(regResp.deviceId, regResp.deviceToken, name);
+      } catch (saveErr) {
+        if (!this.disposed) {
+          this.regOk = false;
+          this.regStatus = `注册成功但身份保存失败: ${saveErr}`;
+        }
+        return;
+      }
+      if (this.disposed) {
+        return;
+      }
+      this.deviceId = regResp.deviceId;
+      this.deviceToken = regResp.deviceToken;
       this.deviceName = name;
       this.regOk = true;
-      this.regStatus = `注册成功（serverTime=${resp.serverTime}）`;
+      this.regStatus = `注册成功（serverTime=${regResp.serverTime}）`;
       this.startHeartbeat();
-    } catch (e) {
-      this.regOk = false;
-      this.regStatus = `注册失败: ${e}`;
+    } finally {
+      this.registering = false;
     }
   }
 
@@ -204,6 +284,8 @@ export class StorPoolViewModel {
 
   /** 页面卸载时释放 timer（不杀 keeper——长时任务跨页面存续是 H3 语义） */
   dispose(): void {
+    // B-7：标记已销毁，阻止销毁后仍在途的注册/退避继续写状态或启动心跳
+    this.disposed = true;
     this.stopHeartbeat();
   }
 }

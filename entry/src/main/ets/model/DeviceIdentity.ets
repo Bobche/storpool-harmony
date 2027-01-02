@@ -39,13 +39,20 @@ export class DeviceIdentity {
   private cachedToken: string = '';  // load() 时预加载，save()/clear() 时同步更新
 
   async load(context: common.UIAbilityContext): Promise<void> {
-    this.prefs = await preferences.getPreferences(context, { name: PREF_NAME });
+    // B-7：外层异常保护——任何读取失败都包装为 Error 向上抛出，
+    // 由调用方区分「读取失败」与「未注册」，避免误判后多注册一个设备身份。
+    try {
+      this.prefs = await preferences.getPreferences(context, { name: PREF_NAME });
 
-    // P0-4 兼容迁移：旧版 token 存在 preferences 中，迁移到 Asset Store
-    await this.migrateTokenToAsset();
+      // P0-4 兼容迁移：旧版 token 存在 preferences 中，迁移到 Asset Store
+      await this.migrateTokenToAsset();
 
-    // 预加载 token 到缓存（保证 getDeviceToken()/isRegistered() 同步可用）
-    this.cachedToken = await this.loadTokenFromAsset();
+      // 预加载 token 到缓存（保证 getDeviceToken()/isRegistered() 同步可用）
+      this.cachedToken = await this.loadTokenFromAsset();
+    } catch (e) {
+      const msg: string = e instanceof Error ? e.message : `${e}`;
+      throw new Error(`DeviceIdentity 读取失败: ${msg}`);
+    }
   }
 
   /**
@@ -121,7 +128,9 @@ export class DeviceIdentity {
 
   /**
    * 从 Asset Store 读取 deviceToken。
-   * 返回空字符串表示未存储或读取失败。
+   * 返回空字符串仅表示「未存储（未注册）」；
+   * B-7：真正的读取失败（Asset 服务瞬时不可用等）抛出 Error，
+   * 交调用方区分处理，避免被误判为「未注册」而触发全新注册。
    */
   private async loadTokenFromAsset(): Promise<string> {
     try {
@@ -130,19 +139,20 @@ export class DeviceIdentity {
       query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
       const results: Array<asset.AssetMap> = await asset.query(query);
       if (results.length === 0) {
-        return '';
+        return ''; // 未存储 → 未注册（不是读取失败）
       }
       const secretBytes = results[0].get(asset.Tag.SECRET) as Uint8Array;
       if (secretBytes === undefined) {
-        return '';
+        return ''; // 无 SECRET 字段 → 视为未注册
       }
       return bytesToStr(secretBytes);
     } catch (e) {
       const err = e as BusinessError;
       if (err.code === 24000002) {
-        return ''; // not found，正常情况
+        return ''; // not found → 未存储（未注册），非读取失败
       }
-      return ''; // 其他错误也返回空，调用方按未注册处理
+      // B-7：其他错误属「读取失败」，不能当作「未注册」，向上抛出交调用方处理
+      throw new Error(`Asset token 读取失败: ${err.code} ${err.message}`);
     }
   }
 
