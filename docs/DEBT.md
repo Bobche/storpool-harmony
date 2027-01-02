@@ -42,19 +42,21 @@
 
 ---
 
-## 三、Rust NAPI 边界 `.unwrap()`（5 处，其中 3 处真实边界）
+## 三、Rust NAPI 边界 `.unwrap()`（5 处，其中 3 处真实边界，✅ #6/#7/#8 已加固）
 
 > 来源: `git grep -n '\.unwrap()' -- rust/storpool-napi/src/lib.rs`
 
 | # | 文件:行号 | 调用 | 性质 | 风险 |
 |---|-----------|------|------|------|
 | 5 | `rust/storpool-napi/src/lib.rs:138` | `CString::new(s).unwrap_or_else(\|_\| CString::new("<invalid utf8>").unwrap())` | 回退分支内对**字面量** `unwrap` | 极低 — 字面量不含 NUL，不可能 panic |
-| 6 | `rust/storpool-napi/src/lib.rs:191` | `CString::new(name).unwrap()`（`export_fn`） | 真实边界 | 低 — 调用点仅 `lib.rs:503-508` 的 6 个静态字面量函数名 |
-| 7 | `rust/storpool-napi/src/lib.rs:204` | `CString::new(key).unwrap()`（`set_str`） | 真实边界 | 低 — 调用点 `lib.rs:346-348`，均为字面量 key |
-| 8 | `rust/storpool-napi/src/lib.rs:211` | `CString::new(key).unwrap()`（`set_i64`） | 真实边界 | 低 — 调用点 `lib.rs:349-350, 490-492`，均为字面量 key |
+| 6 | `rust/storpool-napi/src/lib.rs:191` | `CString::new(name).unwrap()`（`export_fn`） | 真实边界 | 低 — 调用点仅 `lib.rs:503-508` 的 6 个静态字面量函数名；**✅ 已加固**（见下注） |
+| 7 | `rust/storpool-napi/src/lib.rs:204` | `CString::new(key).unwrap()`（`set_str`） | 真实边界 | 低 — 调用点 `lib.rs:346-348`，均为字面量 key；**✅ 已加固**（见下注） |
+| 8 | `rust/storpool-napi/src/lib.rs:211` | `CString::new(key).unwrap()`（`set_i64`） | 真实边界 | 低 — 调用点 `lib.rs:349-350, 490-492`，均为字面量 key；**✅ 已加固**（见下注） |
 | 9 | `rust/storpool-napi/src/lib.rs:270` | `CString::new(msg).unwrap_or_else(\|_\| CString::new("error").unwrap())` | 回退分支内对**字面量** `unwrap` | 极低；回退文案 `"error"` 语义偏粗 |
 
 **说明**：panic 触发条件（字符串含内部 NUL）在当前调用点全部为编译期字面量，实际不可达；但作为 Native 边界，建议统一改为返回 NAPI Error / `napi_throw_error`，避免未来动态字符串入参时 `.so` 崩溃。
+
+- **✅ #6/#7/#8 已加固（2027-01-02）**：修复提交 `4b5f737`，合并提交 `8cdf19f`（现 `origin/main` HEAD 祖先）。`export_fn`（`:191`）、`set_str` key（`:204`）、`set_i64` key（`:211`）三处 `CString::new().unwrap()` 全部改为 `cstr_or_throw`（内部 `napi_throw_error` 错误路径，不 panic）。#5（`:138`）与 #9（`:270`）为字面量回退分支内的 `unwrap()`，保留不变，风险标注不变。
 
 ---
 
@@ -125,17 +127,19 @@
 
 ---
 
-## 六、ArkTS 侧隐式技术债（静态审查发现，3 条；#14 已修复，未闭环 2 条）
+## 六、ArkTS 侧隐式技术债（静态审查发现，3 条；#14/#15/#16 均已修复，全部闭环）
 
 > `git grep` 正则扫描不到的项，按 `entry/src/main/ets/**` 逐个通道审查（f934766）。
 
 | # | 文件:行号 | 模式 | 风险 |
 |---|-----------|------|------|
 | 14 | `entry/src/main/ets/viewmodel/StorPoolViewModel.ets:51-84` | `ensureRegistration` 单次尝试，catch 后只写 `注册失败: …`，**无退避重试**；仅当后续心跳拿到 401 才经 `selfHeal` 再入（`:130-132`）。`DeviceIdentity.load()`（`DeviceIdentity.ets:41-49`）无外层 try/catch，`loadTokenFromAsset` 内部 catch 后一律返回 `''`（`:140-146`），首启 Asset 瞬时失败会被当作「未注册」走全新注册 | 首启瞬时 I/O 错误 → 多注册一个设备身份；注册网络失败需用户手动重进页面才恢复 —— **✅ 已修复**（见下注） |
-| 15 | `entry/src/main/ets/net/ControlPlaneClient.ets:250-270` | `sessionCache` 按 `baseUrl` 永久缓存，**无失效重建**；`:256` 创建后仅在 `close()`（`:286-290`）移除，而全仓 `.close()` 调用点仅 `NamespaceStore` 的 `rs.close()` 与本函数的 `session.close()`，**`close()` 无任何调用方** | 网络切换 / 服务端重启导致 session 进入坏态时，后续心跳持续失败且不自愈（401 路径依赖能拿到 HTTP 响应）。e2e heal401 全绿不代表此路径被覆盖 |
-| 16 | `entry/src/main/ets/model/NamespaceStore.ets:173-180, 190-197, 205-215` | 4 处 `rs.close()` 均**不在 try/finally 内**，`rowToNode`（`:218-`）或 `getColumnIndex` 抛错时 ResultSet 泄漏；同时 `:45-50` 的 `ALTER TABLE … ADD COLUMN` 用 `catch (_e)` 吞掉全部错误（仅注释假定 duplicate column） | 长时间多轮同步后游标/句柄泄漏；迁移失败被静默 |
+| 15 | `entry/src/main/ets/net/ControlPlaneClient.ets:250-270` | `sessionCache` 按 `baseUrl` 永久缓存，**无失效重建**；`:256` 创建后仅在 `close()`（`:286-290`）移除，而全仓 `.close()` 调用点仅 `NamespaceStore` 的 `rs.close()` 与本函数的 `session.close()`，**`close()` 无任何调用方** | 网络切换 / 服务端重启导致 session 进入坏态时，后续心跳持续失败且不自愈（401 路径依赖能拿到 HTTP 响应）。e2e heal401 全绿不代表此路径被覆盖 —— **✅ 已修复**（见下注） |
+| 16 | `entry/src/main/ets/model/NamespaceStore.ets:173-180, 190-197, 205-215` | 4 处 `rs.close()` 均**不在 try/finally 内**，`rowToNode`（`:218-`）或 `getColumnIndex` 抛错时 ResultSet 泄漏；同时 `:45-50` 的 `ALTER TABLE … ADD COLUMN` 用 `catch (_e)` 吞掉全部错误（仅注释假定 duplicate column） | 长时间多轮同步后游标/句柄泄漏；迁移失败被静默 —— **✅ 已修复**（见下注） |
 
 - **✅ #14 已修复（2027-01-02）**：修复提交 `ab96400`，合并提交 `8a392b0`（现 `origin/main` HEAD）。`ensureRegistration` 改为有限次指数退避重试——`REG_MAX_ATTEMPTS = 4`（含首次）、`REG_BASE_BACKOFF_MS = 800` 逐次翻倍、`REG_MAX_BACKOFF_MS = 8000` 上限（`StorPoolViewModel.ets:20-22`），另加销毁标记与并发注册守卫（防止页面销毁后写状态、并发重复注册）；`DeviceIdentity.load` 增加外层异常保护，`loadTokenFromAsset` 仅在 not-found 返回空串、读取失败抛 `Error`，区分「读取失败」与「未注册」，首启 Asset 瞬时失败不再误走全新注册。心跳/401 自愈与冷却逻辑不变。**本项不再算未闭环**（表中行号为 f934766 基线记录，保留作审计线索）。
+- **✅ #15 已修复（2027-01-02）**：修复提交 `10fb864`，修正提交 `b0cd7d2`，合并提交 `1fd066b`（现 `origin/main` HEAD）。`ControlPlaneClient` 的 `sessionCache` 在 `fetch` 遇到连接类错误（`TransportException`、`ConnectException`、`TimeoutException`、ECONNRESET/ECONNREFUSED/EPIPE 等）或服务端返回 5xx 时，主动 `close()` 并移除缓存条目，迫使下一轮惰性重建新 session；401 或 4xx（非连接类错误）不触发失效重建，保留 401 自愈路径。关键文件 `entry/src/main/ets/net/ControlPlaneClient.ets`。验收：`bash build.sh --hap` 成功；device e2e 28 passed / 0 failed / 1 skipped；http 2 passed / 0 failed；contract 27 PASS / 0 FAIL。
+- **✅ #16 已修复（2027-01-02）**：修复提交 `10fb864`，修正提交 `b0cd7d2`，合并提交 `1fd066b`（现 `origin/main` HEAD）。`NamespaceStore` 的 4 处 `rs.close()` 全部改为 `try { ... } finally { rs.close() }` 包裹，确保异常路径下 ResultSet 不泄漏；`sha256` 列迁移逻辑改为先 `PRAGMA table_info` 探测列是否存在，再决定是否执行 `ALTER TABLE … ADD COLUMN sha256`——鸿蒙 relationalStore 将 duplicate column 错误包装成通用文案（非 duplicate column 字样），无法按错误文案甄别，`PRAGMA table_info` 探测方案消除此差异。关键文件 `entry/src/main/ets/model/NamespaceStore.ets`。验收同上。
 
 **旧版清单已作废的条目（勿再引用）**：
 
@@ -154,10 +158,10 @@
 | Rust NAPI `.unwrap()` 边界点 | 5（真实边界 3 + 字面量回退 2） |
 | KNOWN_ISSUES 条目（4.1–4.5） | 21（协议状态 5 + BEP v1 必备 7 + 性能 3 + 安全 3 + 测试覆盖 3） |
 | KNOWN_ISSUES 文档不一致 | 4 |
-| ArkTS 隐式技术债 | 3（#14 已修复，剩 2 未闭环：#15/#16） |
+| ArkTS 隐式技术债 | 3（#14 已于 `ab96400` 修复，#15/#16 已于 `10fb864`/`b0cd7d2` 修复，合并 `1fd066b`，全部闭环） |
 | **登记项合计（不含 2 条误报）** | **37** |
 
-> 统计口径：一行为一项；「登记项合计」= 3 + 1 + 5 + 21 + 4 + 3 = 37（登记口径，修复后条目仍保留供审计）。其中需要改代码的项：原 3 条 ArkTS 隐式技术债（#14/#15/#16），**#14 已于 `ab96400` 修复（合并 `8a392b0`），现剩 #15、#16 两条待改**；原「常量过期」1 项已于 `9bce11b` 修复（合并 `9294483`），不再计入待改；其余为 vendor 上游待办、边界加固建议与文档修正。
+> 统计口径：一行为一项；「登记项合计」= 3 + 1 + 5 + 21 + 4 + 3 = 37（登记口径，修复后条目仍保留供审计）。其中需要改代码的项：**全部 3 条 ArkTS 隐式技术债（#14/#15/#16）均已修复并合入 main**；#14 于 `ab96400` 修复（合并 `8a392b0`），#15/#16 于 `10fb864`/`b0cd7d2` 修复（合并 `1fd066b`）；NAPI unwrap 3 处真实边界（#6/#7/#8）已于 `4b5f737` 加固（合并 `8cdf19f`），改为 `cstr_or_throw` + `napi_throw_error` 错误路径，不 panic；原「常量过期」1 项已于 `9bce11b` 修复（合并 `9294483`），不再计入待改；需要改代码项降为 0（其余为 vendor 上游待办、边界加固建议与文档修正）。
 
 ---
 
