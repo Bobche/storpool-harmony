@@ -12,6 +12,8 @@ use crate::messages::{
 };
 use crate::{Result, SyncthingError};
 use prost::Message;
+use std::collections::BTreeSet;
+use syncthing_core::BlockHash;
 
 /// Hello Magic Number (4 bytes, big-endian)
 pub const HELLO_MAGIC: u32 = 0x2EA7D90B;
@@ -245,6 +247,128 @@ pub async fn exchange_cluster_config<S: AsyncRead + AsyncWrite + Unpin>(
         their_config.folders.len()
     );
     Ok(their_config)
+}
+
+// ============================================
+// K16: 证书固定（certificate pinning，opts-in，默认行为不变）
+// ============================================
+
+/// SHA-256 证书指纹的字节长度。
+pub const CERT_FINGERPRINT_LEN: usize = 32;
+
+/// 允许的对端证书指纹集合（K16 证书固定，opts-in）。
+///
+/// 指纹为证书 DER 编码字节的 SHA-256 摘要。构造时接受 hex 字符串
+/// （大小写不敏感，允许 OpenSSL 风格的 `AA:BB:...` 冒号分隔）。
+///
+/// 典型调用时机：TLS 握手完成后、[`exchange_hello`] /
+/// [`exchange_hello_server`] 之前，用从 TLS 层（如 rustls）取到的
+/// 对端证书 DER 字节调用 [`CertificatePins::verify_cert`]。
+/// 未设置任何 pin（集合为空）时视为未启用固定，保持既有
+/// permissive 默认行为不变。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CertificatePins {
+    pins: BTreeSet<[u8; CERT_FINGERPRINT_LEN]>,
+}
+
+impl CertificatePins {
+    /// 创建空 pin 集合：固定未启用，[`verify_cert`](Self::verify_cert) 放行任何证书。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 从 SHA-256 hex 字符串迭代器构建 pin 集合；任一条目非法即返回 config 错误。
+    pub fn from_hex<I, S>(pins: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = Self::new();
+        for pin in pins {
+            set.add_hex(pin.as_ref())?;
+        }
+        Ok(set)
+    }
+
+    /// 添加单个 SHA-256 hex 指纹（大小写不敏感，允许冒号/空白分隔）。
+    pub fn add_hex(&mut self, pin: &str) -> Result<()> {
+        self.pins.insert(parse_fingerprint_hex(pin)?);
+        Ok(())
+    }
+
+    /// pin 集合是否为空（等价于证书固定未启用）。
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    /// pin 集合中的指纹数量。
+    pub fn len(&self) -> usize {
+        self.pins.len()
+    }
+
+    /// 计算证书 DER 字节的 SHA-256 指纹（小写 hex，无分隔符）。
+    pub fn fingerprint_hex(cert_der: &[u8]) -> String {
+        let digest = BlockHash::from_data(cert_der);
+        fingerprint_hex_of(digest.as_bytes())
+    }
+
+    /// 原始指纹字节是否在集合内。
+    pub fn contains_fingerprint(&self, fingerprint: &[u8; CERT_FINGERPRINT_LEN]) -> bool {
+        self.pins.contains(fingerprint)
+    }
+
+    /// 校验对端证书（opts-in）：
+    ///
+    /// - 固定未启用（集合为空）：直接放行，既有 permissive 默认语义不变；
+    /// - 已启用且指纹命中：返回 `Ok(())`；
+    /// - 已启用且指纹未命中：返回明确的 protocol 错误，绝不静默放行。
+    pub fn verify_cert(&self, cert_der: &[u8]) -> Result<()> {
+        if self.pins.is_empty() {
+            debug!("certificate pinning not enabled (empty pin set); accepting peer certificate");
+            return Ok(());
+        }
+        let digest = BlockHash::from_data(cert_der);
+        let fingerprint = digest.as_bytes();
+        if self.pins.contains(fingerprint) {
+            debug!("certificate pin matched: {}", fingerprint_hex_of(fingerprint));
+            return Ok(());
+        }
+        Err(SyncthingError::protocol(format!(
+            "certificate pinning: peer certificate fingerprint {} not in allowed pin set ({} pin(s))",
+            fingerprint_hex_of(fingerprint),
+            self.pins.len()
+        )))
+    }
+}
+
+/// 解析 hex 指纹字符串为原始字节；容忍 `:` 分隔与空白，其余非法输入返回 config 错误。
+fn parse_fingerprint_hex(pin: &str) -> Result<[u8; CERT_FINGERPRINT_LEN]> {
+    let cleaned: String = pin
+        .chars()
+        .filter(|c| *c != ':' && !c.is_whitespace())
+        .collect();
+    if !cleaned.is_ascii() || cleaned.len() != CERT_FINGERPRINT_LEN * 2 {
+        return Err(SyncthingError::config(format!(
+            "invalid certificate pin {:?}: expected {} hex chars (SHA-256)",
+            pin,
+            CERT_FINGERPRINT_LEN * 2
+        )));
+    }
+    let mut out = [0u8; CERT_FINGERPRINT_LEN];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16).map_err(|_| {
+            SyncthingError::config(format!("invalid certificate pin {:?}: not hex", pin))
+        })?;
+    }
+    Ok(out)
+}
+
+fn fingerprint_hex_of(bytes: &[u8; CERT_FINGERPRINT_LEN]) -> String {
+    let mut s = String::with_capacity(CERT_FINGERPRINT_LEN * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
 }
 
 #[cfg(test)]
@@ -521,5 +645,83 @@ mod tests {
         let bob_received = bob_handle.await.unwrap();
         assert_eq!(bob_received.device_name, "alice");
         assert_eq!(received.device_name, "bob");
+    }
+
+    // ---- K16: 证书固定 ----
+
+    /// 测试用"证书"（任意字节串）：固定只关心 SHA-256 指纹，无需真实 X.509。
+    fn fake_cert_der(tag: u8) -> Vec<u8> {
+        (0..64u8).map(|i| i ^ tag).collect()
+    }
+
+    #[test]
+    fn test_cert_pin_match_passes() {
+        let cert = fake_cert_der(0x11);
+        let pins = CertificatePins::from_hex([CertificatePins::fingerprint_hex(&cert)])
+            .expect("valid hex pin must parse");
+        assert!(!pins.is_empty());
+        assert_eq!(pins.len(), 1);
+        assert!(pins.contains_fingerprint(BlockHash::from_data(&cert).as_bytes()));
+        pins.verify_cert(&cert).expect("matching fingerprint must pass");
+    }
+
+    #[test]
+    fn test_cert_pin_mismatch_returns_protocol_error() {
+        let cert = fake_cert_der(0x22);
+        let other = fake_cert_der(0x33);
+        let pins = CertificatePins::from_hex([CertificatePins::fingerprint_hex(&other)]).unwrap();
+        let err = pins
+            .verify_cert(&cert)
+            .expect_err("mismatched fingerprint must fail")
+            .to_string();
+        // 必须是明确的 Protocol 错误而非静默放行，且消息携带实际指纹便于排障
+        assert!(err.starts_with("Protocol error"), "{}", err);
+        assert!(err.contains("certificate pinning"), "{}", err);
+        assert!(err.contains("not in allowed pin set"), "{}", err);
+        assert!(err.contains(&CertificatePins::fingerprint_hex(&cert)), "{}", err);
+    }
+
+    #[test]
+    fn test_cert_pinning_unset_keeps_permissive_default() {
+        // 未设置 pin（空集合）时放行任何证书，与既有 permissive 默认行为一致
+        let cert = fake_cert_der(0x44);
+        assert!(CertificatePins::new().is_empty());
+        CertificatePins::new()
+            .verify_cert(&cert)
+            .expect("empty pin set must keep permissive default");
+        CertificatePins::default()
+            .verify_cert(&cert)
+            .expect("empty pin set must keep permissive default");
+    }
+
+    #[test]
+    fn test_cert_pin_hex_accepts_openssl_style() {
+        // 大写 + 冒号分隔的 OpenSSL 指纹风格必须与纯小写 hex 归一化为同一 pin
+        let cert = fake_cert_der(0x55);
+        let plain = CertificatePins::fingerprint_hex(&cert);
+        assert!(plain.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        let mut styled = String::new();
+        for (i, c) in plain.chars().enumerate() {
+            if i > 0 && i % 2 == 0 {
+                styled.push(':');
+            }
+            styled.push(c.to_ascii_uppercase());
+        }
+        let pins = CertificatePins::from_hex([&styled]).expect("openssl-style pin must parse");
+        pins.verify_cert(&cert)
+            .expect("colon-separated uppercase hex must match");
+    }
+
+    #[test]
+    fn test_cert_pin_rejects_invalid_hex() {
+        // 非法长度 / 非 hex 字符 / 非 ASCII 必须报 config 错误，不得 panic
+        assert!(CertificatePins::from_hex(["abcd"]).is_err());
+        assert!(CertificatePins::from_hex([&"z".repeat(64)]).is_err());
+        assert!(CertificatePins::from_hex([&"\u{4e2d}".repeat(32)]).is_err());
+        let err = CertificatePins::from_hex(["abcd"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Configuration error"), "{}", err);
+        assert!(err.contains("invalid certificate pin"), "{}", err);
     }
 }
