@@ -78,6 +78,11 @@ pub enum MessageType {
     DownloadProgress = 5,
     Ping = 6,
     Close = 7,
+    /// Additive keepalive acknowledgement type (extension beyond BEP message types 0-7).
+    ///
+    /// BEP v1 has no dedicated Pong type (a Pong is an echoed Ping); this variant
+    /// is used only by this crate's explicit keepalive handshake (K9).
+    Pong = 8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, prost::Enumeration)]
@@ -261,6 +266,25 @@ pub struct Response {
     pub code: i32,
 }
 
+/// Ping / Pong keepalive payload (K9).
+///
+/// BEP v1 defines a single empty `Ping` message for keepalive. To support an
+/// explicit request/response keepalive handshake and to correlate a Pong with
+/// its originating Ping, we carry a numeric `id`. A real BEP peer sending the
+/// empty Ping decodes as `id == 0`, and we simply echo `0` back.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Ping {
+    #[prost(int64, tag = "1")]
+    pub id: i64,
+}
+
+impl Ping {
+    /// Construct a Ping/Pong payload with the given correlation id.
+    pub fn new(id: i64) -> Self {
+        Self { id }
+    }
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Index {
     #[prost(string, tag = "1")]
@@ -364,6 +388,40 @@ pub fn encode_message<M: prost::Message>(msg: &M) -> crate::Result<bytes::Bytes>
 
 pub fn decode_message<M: prost::Message + Default>(buf: &[u8]) -> crate::Result<M> {
     M::decode(buf).map_err(|e| crate::SyncthingError::protocol(format!("decode failed: {}", e)))
+}
+
+// ============================================
+// BEP message framing (v1: 4-byte length + 2-byte header)
+// ============================================
+
+/// Maximum protobuf payload size accepted for a single message (500 KiB,
+/// aligned with Syncthing's `MaxMessageLen`).
+pub const MAX_MESSAGE_SIZE: usize = 500 * 1024;
+
+/// Length of the fixed BEP message header in bytes.
+pub const MESSAGE_HEADER_LEN: usize = 2;
+
+/// Default BEP protocol version placed in the frame header.
+pub const BEP_VERSION: u8 = 1;
+
+/// Encode a 2-byte BEP frame header.
+///
+/// Layout: `byte0 = (version << 4) | (msg_type >> 8)`, `byte1 = msg_type & 0xFF`.
+pub fn encode_header(msg_type: MessageType, version: u8) -> [u8; MESSAGE_HEADER_LEN] {
+    let ty = msg_type as i32;
+    [
+        (version << 4) | (((ty >> 8) as u8) & 0x0F),
+        (ty & 0xFF) as u8,
+    ]
+}
+
+/// Decode a 2-byte BEP frame header into `(version, message_type)`.
+pub fn decode_header(header: [u8; MESSAGE_HEADER_LEN]) -> crate::Result<(u8, MessageType)> {
+    let version = header[0] >> 4;
+    let ty = (((header[0] & 0x0F) as i32) << 8) | header[1] as i32;
+    let msg_type = MessageType::try_from(ty)
+        .map_err(|_| crate::SyncthingError::protocol(format!("unknown message type: {}", ty)))?;
+    Ok((version, msg_type))
 }
 
 mod conversions;

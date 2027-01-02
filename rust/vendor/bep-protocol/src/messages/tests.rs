@@ -185,3 +185,35 @@ fn test_cluster_config_roundtrip() {
     let decoded: ClusterConfig = decode_message(&encoded).unwrap();
     assert_eq!(cc, decoded);
 }
+
+#[test]
+fn test_ping_roundtrip() {
+    let ping = Ping::new(12345);
+    let encoded = encode_message(&ping).unwrap();
+    let decoded: Ping = decode_message(&encoded).unwrap();
+    assert_eq!(decoded.id, 12345);
+}
+
+#[test]
+fn test_frame_header_roundtrip() {
+    for ty in [
+        MessageType::ClusterConfig,
+        MessageType::Request,
+        MessageType::Response,
+        MessageType::Ping,
+        MessageType::Pong,
+        MessageType::Close,
+    ] {
+        let header = encode_header(ty, BEP_VERSION);
+        let (version, decoded) = decode_header(header).unwrap();
+        assert_eq!(version, BEP_VERSION);
+        assert_eq!(decoded, ty);
+    }
+}
+
+#[test]
+fn test_frame_header_layout() {
+    // 默认版本 1 + Ping(6) => byte0=0x10, byte1=0x06
+    let header = encode_header(MessageType::Ping, BEP_VERSION);
+    assert_eq!(header, [0x10, 0x06]);
+}
