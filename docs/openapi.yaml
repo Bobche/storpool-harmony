@@ -17,6 +17,9 @@ info:
 
     ## 认证
     - `POST /devices/register` 和 `GET /devices` 不需要认证
+    - `POST /admin/namespace/delete` 与 `POST /admin/namespace/rollback` 是
+      mock 测试控制端点（驱动 P0-1 删除/版本回退用例），不属设备鉴权面，
+      标注 `security: []`；Go 生产实现若暴露管理面须自行加内部鉴权
     - 其他端点需要 `Authorization: Bearer <deviceToken>` 头
 
     ## 不纳入本契约的测试专用端点
@@ -296,6 +299,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RegisterResponse'
+        '400':
+          description: 参数校验失败（deviceName/platform 缺失、空白或非字符串）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # ---- H1：设备心跳 ----
   /devices/heartbeat:
@@ -376,6 +385,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NamespaceResponse'
+        '400':
+          description: since 参数非法（非整数字符串；服务端不得崩溃，须返回明确错误）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: 认证失败
           content:
@@ -502,6 +517,9 @@ paths:
         将指定节点及其所有子节点标记为 `deleted=true`（墓碑模式），
         推进全局版本号一次，所有受影响节点绑定同一版本。
         客户端下次增量拉取将收到墓碑并执行本地删除。
+
+        mock 测试控制端点（不属设备鉴权面，security: []）。
+      security: []
       requestBody:
         required: true
         content:
@@ -515,6 +533,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DeleteResponse'
+        '400':
+          description: 参数校验失败（id 缺失或非 integer——required=[id]，禁止隐式按 id=0 处理）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: 节点不存在
           content:
@@ -531,6 +555,10 @@ paths:
         模拟服务端版本回退（如降级/重置后全局版本倒退）。
         客户端下次增量拉取将看到 `resp.version < since`，
         须触发全量重拉（清库 + 全量拉取），禁止将游标写回退值。
+
+        mock 测试控制端点（不属设备鉴权面，security: []）。
+        版本回退是游标保护敏感操作：version 缺失不得隐式回退到 0。
+      security: []
       requestBody:
         required: true
         content:
@@ -544,6 +572,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RollbackResponse'
+        '400':
+          description: 参数校验失败（version 缺失或非 integer——required=[version]）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # ---- 健康检查 ----
   /health:
