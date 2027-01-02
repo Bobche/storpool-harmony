@@ -5,6 +5,10 @@
 - 正例：状态码 + 响应必需字段/类型
 - 负例：错误 token→401、缺失必填字段→4xx、namespace 版本回退语义
 
+补充：POST /admin/namespace/add-file 仅在 mock 中实现、openapi.yaml 尚未收录，
+本脚本末尾以「mock 约定端点」直接固定用例校验（不参与 openapi 端点提取），
+是否补进 openapi.yaml 待 A 裁决。
+
 用法：python tools/contract_check.py
 退出码：0=全过，非0=有FAIL
 
@@ -19,6 +23,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+import hashlib
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
@@ -231,7 +236,35 @@ def http_request(base_url, method, path, headers=None, body=None, timeout=10):
         return status, resp_json, resp_headers
 
 
+def error_body_ok(resp, require_server_time=True):
+    """校验 ErrorResponse 语义：error 为非空字符串，serverTime 为 int。"""
+    if not isinstance(resp, dict):
+        return False, "error body is not a JSON object"
+    err = resp.get("error")
+    if not isinstance(err, str) or not err.strip():
+        return False, "error field missing or not a non-empty string"
+    if require_server_time and not isinstance(resp.get("serverTime"), int):
+        return False, "serverTime missing or not int"
+    return True, ""
+
+
 # ---- 空闲端口探测 ----
+def http_get_bytes(base_url, path, headers=None, timeout=10):
+    """GET 纯二进制响应，返回 (status, body_bytes, headers)。"""
+    req = urllib.request.Request(base_url + path, method="GET")
+    if headers:
+        for k, v in headers.items():
+            req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return (resp.status,
+                    resp.read(),
+                    {k.lower(): v for k, v in resp.headers.items()})
+    except urllib.error.HTTPError as e:
+        return (e.code, e.read(),
+                {k.lower(): v for k, v in e.headers.items()})
+
+
 def find_free_port():
     """找一个空闲端口（避开 8765 常用端口，从 18765 开始）"""
     for port in range(18765, 18850):
@@ -335,8 +368,13 @@ def run_checks(base_url, endpoints, schemas_required):
         )
         ok = status == 401
         detail = f"status={status}"
-        if ok and resp and "error" in resp:
-            detail = "status=401, error field present"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=401, error + serverTime typed"
+            else:
+                ok = False
+                detail += f", {why}"
         record(name, ok, detail)
     else:
         record("POST /devices/heartbeat -- 契约缺失", False, "openapi.yaml 中未定义此端点")
@@ -412,6 +450,13 @@ def run_checks(base_url, endpoints, schemas_required):
         )
         ok = status == 401
         detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=401, error + serverTime typed"
+            else:
+                ok = False
+                detail += f", {why}"
         record(name, ok, detail)
     else:
         record("GET /namespace -- 契约缺失", False, "openapi.yaml 中未定义此端点")
@@ -451,8 +496,75 @@ def run_checks(base_url, endpoints, schemas_required):
             if ok:
                 if "content-range" not in headers:
                     ok = False; detail += ", missing Content-Range"
+                elif not re.fullmatch(r"bytes \d+-\d+/\d+",
+                                      headers["content-range"].strip()):
+                    ok = False; detail += (
+                        f", bad Content-Range format: {headers['content-range']}")
                 else:
-                    detail = "status=206, Content-Range present"
+                    detail = (f"status=206, Content-Range={headers['content-range']}"
+                              " (bytes start-end/total)")
+            record(name, ok, detail)
+
+            # 正例：Range 越界 -> 416 + Content-Range: bytes */total
+            name = "GET /data/3 -- 边界（Range 越界 -> 416）"
+            status, body, headers = http_get_bytes(
+                base_url, "/data/3",
+                headers={"Authorization": f"Bearer {device_token}",
+                         "Range": "bytes=999999999-"},
+            )
+            ok = status == 416
+            detail = f"status={status}"
+            if ok:
+                cr = headers.get("content-range", "")
+                if not re.fullmatch(r"bytes \*/\d+", cr.strip()):
+                    ok = False
+                    detail += f", bad Content-Range for 416: {cr!r}"
+                else:
+                    detail = f"status=416, Content-Range={cr} (*/total)"
+            record(name, ok, detail)
+
+            # 负例：无 token -> 401
+            name = "GET /data/3 -- 负例（无 token -> 401）"
+            status, resp, _ = http_request(base_url, "GET", "/data/3")
+            ok = status == 401
+            detail = f"status={status}"
+            if ok:
+                body_ok, why = error_body_ok(resp)
+                if body_ok:
+                    detail = "status=401, error + serverTime typed"
+                else:
+                    ok = False
+                    detail += f", {why}"
+            record(name, ok, detail)
+
+            # 负例：非 file 类型节点（/photos=2 为 dir）-> 400
+            name = "GET /data/2 -- 负例（非 file 节点 -> 400）"
+            status, resp, _ = http_request(
+                base_url, "GET", "/data/2",
+                headers={"Authorization": f"Bearer {device_token}"},
+            )
+            ok = status == 400
+            detail = f"status={status}"
+            if ok and resp is not None:
+                if not isinstance(resp, dict) or "error" not in resp:
+                    ok = False
+                    detail += ", error field missing"
+                else:
+                    detail = "status=400, error field present"
+            record(name, ok, detail)
+
+            # 负例：不存在节点 -> 404
+            name = "GET /data/9999 -- 负例（不存在节点 -> 404）"
+            status, resp, _ = http_request(
+                base_url, "GET", "/data/9999",
+                headers={"Authorization": f"Bearer {device_token}"},
+            )
+            ok = status == 404
+            detail = f"status={status}"
+            if ok and resp is not None:
+                if not isinstance(resp, dict) or "error" not in resp:
+                    ok = False
+                    detail += ", error field missing"
             record(name, ok, detail)
         else:
             record("GET /data/{nodeId} -- 正例", False, "注册失败，无 token")
@@ -560,6 +672,146 @@ def run_checks(base_url, endpoints, schemas_required):
         record(name, ok, detail)
     else:
         record("GET /health -- 契约缺失", False, "openapi.yaml 中未定义此端点")
+
+
+    # ========== POST /admin/namespace/add-file（mock 约定端点，openapi 未收录） ==========
+    # 说明：该端点只存在于 mock-control-plane/server.py（H4 边界用例注入），
+    # docs/openapi.yaml 没有对应定义，因此不走 endpoints 判断，直接固定用例。
+    # 是否补进 openapi.yaml 属 A 的领地，留待裁决。
+    name = "POST /admin/namespace/add-file -- 正例（1024B -> 200）"
+    status, resp, _ = http_request(
+        base_url, "POST", "/admin/namespace/add-file",
+        body={"name": "contract-file.bin", "size": 1024, "parentId": 1},
+    )
+    ok = status == 200
+    detail = f"status={status}"
+    added_id = None
+    if ok:
+        if not isinstance(resp, dict):
+            ok = False; detail += ", response not object"
+        elif resp.get("ok") is not True:
+            ok = False; detail += f", ok={resp.get('ok')!r}"
+        elif not isinstance(resp.get("id"), int):
+            ok = False; detail += ", id missing or not int"
+        elif resp.get("size") != 1024:
+            ok = False; detail += f", size={resp.get('size')!r} != 1024"
+        elif not isinstance(resp.get("sha256"), str) or len(resp["sha256"]) != 64:
+            ok = False; detail += ", sha256 missing or not 64 hex chars"
+        elif not isinstance(resp.get("serverTime"), int):
+            ok = False; detail += ", serverTime not int"
+        else:
+            added_id = resp["id"]
+            detail = (f"status=200, ok=true, id={added_id}, "
+                      f"version={resp.get('version')}, sha256 len=64")
+    record(name, ok, detail)
+
+    # 正例：注入的文件可下载且头/体 sha256 一致
+    if added_id is not None:
+        name = "POST /admin/namespace/add-file -- 注入文件 /data 可下载且 sha 一致"
+        status, body, headers = http_get_bytes(
+            base_url, f"/data/{added_id}",
+            headers={"Authorization": f"Bearer {device_token}"},
+        )
+        ok = status == 200
+        detail = f"status={status}"
+        if ok:
+            got = hashlib.sha256(body).hexdigest()
+            hdr = headers.get("x-content-sha256", "")
+            if len(body) != 1024:
+                ok = False; detail += f", body len={len(body)} != 1024"
+            elif not hdr:
+                ok = False; detail += ", missing X-Content-Sha256"
+            elif got != hdr:
+                ok = False; detail += f", body sha {got[:12]}.. != header {hdr[:12]}.."
+            else:
+                detail = f"status=200, {len(body)}B, sha256 body==header=={got[:12]}.."
+        record(name, ok, detail)
+    else:
+        record("POST /admin/namespace/add-file -- 注入文件 /data 可下载且 sha 一致",
+               False, "add-file 正例失败，无 id")
+
+    # 正例：sha256Override 伪造 —— metadata 与 /data 真值分离（供客户端报错用例）
+    name = "POST /admin/namespace/add-file -- sha256Override 伪造元数据（sha 分离）"
+    fake = "0" * 64
+    status, resp, _ = http_request(
+        base_url, "POST", "/admin/namespace/add-file",
+        body={"name": "contract-sha-mismatch.bin", "size": 256,
+              "parentId": 1, "sha256Override": fake},
+    )
+    ok = status == 200
+    detail = f"status={status}"
+    fake_id = None
+    if ok and isinstance(resp, dict):
+        fake_id = resp.get("id")
+        if resp.get("sha256") != fake:
+            ok = False; detail += ", metadata sha256 != override"
+        else:
+            detail = f"status=200, id={fake_id}, metadata sha256 = override"
+    if ok and fake_id is not None:
+        st2, body2, hdrs2 = http_get_bytes(
+            base_url, f"/data/{fake_id}",
+            headers={"Authorization": f"Bearer {device_token}"},
+        )
+        real = hashlib.sha256(body2).hexdigest() if st2 == 200 else ""
+        if st2 != 200:
+            ok = False; detail += f", /data status={st2}"
+        elif len(body2) != 256:
+            ok = False; detail += f", /data len={len(body2)} != 256"
+        elif hdrs2.get("x-content-sha256", "") == fake:
+            ok = False; detail += ", /data header 也返回了伪造值（应返回真实值）"
+        elif hdrs2.get("x-content-sha256") != real:
+            ok = False; detail += ", /data header != 真值"
+        else:
+            detail += f", /data header 真值 {real[:12]}.. != 元数据伪造值"
+    record(name, ok, detail)
+
+    # 负例：缺 name -> 400
+    name = "POST /admin/namespace/add-file -- 负例（缺 name -> 400）"
+    status, resp, _ = http_request(
+        base_url, "POST", "/admin/namespace/add-file",
+        body={"size": 1024, "parentId": 1},
+    )
+    ok = status == 400
+    detail = f"status={status}"
+    if ok:
+        body_ok, why = error_body_ok(resp)
+        if body_ok:
+            detail = "status=400, error + serverTime typed"
+        else:
+            ok = False; detail += f", {why}"
+    record(name, ok, detail)
+
+    # 负例：size 为负 -> 400
+    name = "POST /admin/namespace/add-file -- 负例（size=-1 -> 400）"
+    status, resp, _ = http_request(
+        base_url, "POST", "/admin/namespace/add-file",
+        body={"name": "neg-size.bin", "size": -1, "parentId": 1},
+    )
+    ok = status == 400
+    detail = f"status={status}"
+    if ok:
+        body_ok, why = error_body_ok(resp)
+        if body_ok:
+            detail = "status=400, error + serverTime typed"
+        else:
+            ok = False; detail += f", {why}"
+    record(name, ok, detail)
+
+    # 负例：parentId 不存在 -> 404
+    name = "POST /admin/namespace/add-file -- 负例（parentId=9999 -> 404）"
+    status, resp, _ = http_request(
+        base_url, "POST", "/admin/namespace/add-file",
+        body={"name": "orphan.bin", "size": 16, "parentId": 9999},
+    )
+    ok = status == 404
+    detail = f"status={status}"
+    if ok:
+        body_ok, why = error_body_ok(resp)
+        if body_ok:
+            detail = "status=404, error + serverTime typed"
+        else:
+            ok = False; detail += f", {why}"
+    record(name, ok, detail)
 
 
 # ---- 主流程 ----
