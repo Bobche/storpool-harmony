@@ -3,7 +3,7 @@
 """StorPool 完整 e2e 流程脚本（P1-1，机器 C：feat/e2e-scripts）
 
 三件套分层：
-  mock-control-plane/selftest.py — 协议层：mock 端点 HTTP 语义自检（24 用例）
+  mock-control-plane/selftest.py — 协议层：mock 端点 HTTP 语义自检（27 用例）
   e2e/hapctl.py                  — 设备层：HAP 构建/安装/启动 + uitest 驱动原语
   e2e/e2e.py                     — 流程层：本文件（编排协议层 + 设备层成完整 e2e）
 
@@ -59,8 +59,8 @@ PORT = 8765
 BASE = f'http://127.0.0.1:{PORT}'
 LOG_DIR = os.path.join(HERE, 'logs')
 
-# selftest.py 24 用例（协议层，作阶段校验基准；a1e354e 起用例 19-24 入库）
-SELFTEST_CASES = 24
+# selftest.py 27 用例（协议层，作阶段校验基准；a1e354e 起用例 19-24 入库，后续增至 27）
+SELFTEST_CASES = 27
 
 
 # ============================================================
@@ -202,7 +202,7 @@ def try_start_emulator() -> bool:
 
 
 # ============================================================
-# 阶段 http：协议层自检（selftest.py 24 用例）
+# 阶段 http：协议层自检（selftest.py 27 用例）
 # ============================================================
 
 def phase_http(rep: Report) -> bool:
@@ -518,8 +518,10 @@ def main() -> int:
     try:
         if args.phase in ('http', 'all'):
             http_ok = phase_http(rep)
-            if args.phase == 'http':
-                device_ok = False  # 仅 http 模式不算 device 结果
+            # 仅 http 模式：device_ok 保持 True，退出码只由用例 FAIL 计数决定
+            # （此前写成 device_ok = False，导致 --phase http 全过也返回 1）
+            if args.phase == 'http' and not http_ok:
+                device_ok = False
         if args.phase in ('device', 'all', 'heal401'):
             # 设备解析（BLOCKED 语义：环境不可用，非脚本失败）
             hdc = None
