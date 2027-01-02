@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P0-1/P0-2 mock 端点自检（tombstone 删除语义 + 版本回退用例）
+"""P0-1/P0-2 mock 端点自检（tombstone 删除语义 + 版本回退用例 + A-11 契约对齐）
 
 用法：python selftest.py [port]   （默认 8765，须先启动 server.py）
 
@@ -33,6 +33,20 @@
   25. 缺失 deviceName（platform 在）→ 400 + error body
   26. 缺失 platform（deviceName 在）→ 400
   27. 空字符串 deviceName → 400
+  --- A-11 契约对齐新增用例（docs/openapi.yaml 单一事实源逐路由核对）---
+  28. heartbeat 正例：200 {status:ok, serverTime} + /devices 快照 heartbeatCount 推进
+  29. heartbeat deviceId 与 token 不匹配 → 401（契约 401 描述语义）
+  30. /data 无 token → 401 + ErrorResponse（与 /namespace 鉴权面一致）
+  31. 全量拉取节点不带 deleted 字段（契约：墓碑标记仅增量拉取出现）
+  32. 游标保护：回退后旧高游标增量 → resp.version < since 且 0 节点（全量重拉判定依据）
+  33. 增量语义：仅返回 version > since 的节点（注入后恰好命中 1 个）
+  34. 墓碑绑定推进版本且仅增量携带，全量拉取不含
+  35. since 非整数 → 400 + ErrorResponse（服务器不崩，后续请求仍可用）
+  36. delete 缺 id → 400（required=[id]，不再隐式按 id=0 走 404）
+  37. delete id 非整数 → 400（type: integer，字符串 "5" 同样拒绝）
+  38. rollback 缺 version → 400（不得隐式回退到 v0，health 版本不变）
+  39. rollback version 非整数 → 400
+  40. /data 404/400 错误体 ErrorResponse 一致（含 serverTime）
 """
 import hashlib
 import json
@@ -281,6 +295,133 @@ def main() -> None:
                     {'deviceName': '   ', 'platform': 'pytest'})
     check('空 deviceName → 400', code == 400,
           f"status={code} error={err.get('error', '')[:40]}")
+
+    # ---------- A-11 契约对齐新增用例（28-40） ----------
+    # 28. heartbeat 正例：200 + status=ok + serverTime int，/devices 快照同步推进
+    dev_id = reg.get('deviceId', '')
+    code, hb = req('POST', '/devices/heartbeat', {'deviceId': dev_id}, token=tok)
+    _, devs = req('GET', '/devices')
+    snap = devs.get(dev_id, {})
+    check('heartbeat 正例 200 + status ok', code == 200
+          and hb.get('status') == 'ok' and isinstance(hb.get('serverTime'), int)
+          and snap.get('heartbeatCount', 0) >= 1,
+          f'hbCount={snap.get("heartbeatCount")} last={snap.get("lastHeartbeat")}')
+
+    # 29. heartbeat deviceId 与 token 不匹配 → 401（契约 401「deviceId 不匹配」）
+    code, e29 = req('POST', '/devices/heartbeat',
+                    {'deviceId': 'dev-mismatch-000'}, token=tok)
+    check('heartbeat deviceId 不匹配 → 401', code == 401
+          and isinstance(e29.get('error'), str) and bool(e29.get('error')),
+          f'status={code}')
+
+    # 30. /data 无 token → 401 + ErrorResponse（与 /namespace 鉴权面一致）
+    code, _, raw30 = req_raw('GET', '/data/8')
+    b30 = json.loads(raw30) if raw30 else {}
+    check('/data 无 token → 401 + ErrorResponse', code == 401
+          and isinstance(b30.get('error'), str)
+          and isinstance(b30.get('serverTime'), int),
+          f'status={code} body keys={sorted(b30)}')
+
+    # 31. 全量拉取节点均不带 deleted 字段（契约：墓碑标记仅增量拉取出现）
+    code, f31 = req('GET', '/namespace?since=0', token=tok)
+    nodes31 = f31.get('nodes', [])
+    check('全量拉取不携带 deleted 字段', code == 200
+          and f31.get('mode') == 'full' and len(nodes31) > 0
+          and all('deleted' not in n for n in nodes31),
+          f'{len(nodes31)} 节点均无 deleted')
+
+    # 32. 游标保护：服务端回退到 v3，客户端持旧高游标增量拉取 → 0 节点且
+    #     resp.version < since（触发全量重拉的判定依据）；随后恢复版本
+    v_now = f31.get('version', 0)
+    code_rb, rb32 = req('POST', '/admin/namespace/rollback', {'version': 3})
+    code_i, inc32 = req('GET', f'/namespace?since={v_now}', token=tok)
+    code_f, full32 = req('GET', '/namespace?since=0', token=tok)
+    req('POST', '/admin/namespace/rollback', {'version': v_now})  # 恢复
+    check('回退后旧游标增量 → version<since 且 0 节点',
+          code_rb == 200 and rb32.get('previous') == v_now and rb32.get('version') == 3
+          and code_i == 200 and inc32.get('mode') == 'incremental'
+          and inc32.get('version') == 3 and inc32.get('version') < v_now
+          and len(inc32.get('nodes', [])) == 0
+          and code_f == 200 and full32.get('mode') == 'full',
+          f'v{v_now}→3，since={v_now} → {len(inc32.get("nodes", []))} 节点（客户端须全量重拉）')
+
+    # 33. 增量语义：注入节点推进版本后，增量 since=v8-1 恰好命中该节点且
+    #     所有返回节点 version > since（契约「返回 version > since 的节点」）
+    n5 = add_edge_file('inc-probe.bin', 4096)
+    v_add = n5.get('version', 0)
+    code, inc33 = req('GET', f'/namespace?since={v_add - 1}', token=tok)
+    nodes33 = inc33.get('nodes', [])
+    check('增量仅返回 version>since 的节点', code == 200
+          and inc33.get('mode') == 'incremental'
+          and len(nodes33) == 1 and nodes33[0]['id'] == n5['id']
+          and all(n['version'] > v_add - 1 for n in nodes33),
+          f'命中 {len(nodes33)} 节点（期望 1：id={n5["id"]} v{v_add}）')
+
+    # 34. 墓碑绑定推进版本且仅增量携带：删除注入节点 → 增量 deleted=true
+    #     version=推进后版本；全量重拉不含该节点
+    code, d34 = req('POST', '/admin/namespace/delete', {'id': n5['id']})
+    _, inc34 = req('GET', f'/namespace?since={v_add}', token=tok)
+    _, full34 = req('GET', '/namespace?since=0', token=tok)
+    tomb34 = next((n for n in inc34.get('nodes', []) if n['id'] == n5['id']), None)
+    check('墓碑绑定推进版本且仅增量携带', code == 200
+          and d34.get('tombstoned') == [n5['id']]
+          and d34.get('version') == v_add + 1
+          and tomb34 is not None and tomb34.get('deleted') is True
+          and tomb34.get('version') == v_add + 1
+          and all(n['id'] != n5['id'] for n in full34.get('nodes', [])),
+          f'tombstoned={d34.get("tombstoned")} v{d34.get("version")}')
+
+    # 35. since 非整数 → 400 + ErrorResponse（旧实现 int() 崩连接；400 后服务仍可用）
+    code, e35 = req('GET', '/namespace?since=abc', token=tok)
+    code2, ns35 = req('GET', '/namespace?since=0', token=tok)
+    check('since 非整数 → 400 且服务不崩', code == 400
+          and isinstance(e35.get('error'), str) and bool(e35.get('error'))
+          and isinstance(e35.get('serverTime'), int)
+          and code2 == 200 and ns35.get('mode') == 'full',
+          f'status={code}，随后 since=0 status={code2}')
+
+    # 36. delete 缺 id → 400（契约 required=[id]，不再隐式按 id=0 走 404）
+    code, e36 = req('POST', '/admin/namespace/delete', {})
+    check('delete 缺 id → 400 + ErrorResponse', code == 400
+          and isinstance(e36.get('error'), str) and bool(e36.get('error'))
+          and isinstance(e36.get('serverTime'), int),
+          f'status={code} error={e36.get("error", "")[:40]}')
+
+    # 37. delete id 非整数 → 400（契约 type: integer，字符串 "5" 同样按类型拒绝）
+    code, e37 = req('POST', '/admin/namespace/delete', {'id': '5'})
+    check('delete id 非整数 → 400', code == 400
+          and isinstance(e37.get('error'), str)
+          and isinstance(e37.get('serverTime'), int),
+          f'status={code}')
+
+    # 38. rollback 缺 version → 400 且不隐式回退（health 的 namespaceVersion 不变）
+    _, h38a = req('GET', '/health')
+    v38a = h38a.get('namespaceVersion')
+    code, e38 = req('POST', '/admin/namespace/rollback', {})
+    _, h38b = req('GET', '/health')
+    check('rollback 缺 version → 400 不隐式回退', code == 400
+          and isinstance(e38.get('error'), str)
+          and isinstance(e38.get('serverTime'), int)
+          and h38b.get('namespaceVersion') == v38a,
+          f'status={code} version {v38a}→{h38b.get("namespaceVersion")}')
+
+    # 39. rollback version 非整数（字符串 "2"）→ 400
+    code, e39 = req('POST', '/admin/namespace/rollback', {'version': '2'})
+    check('rollback version 非整数 → 400', code == 400
+          and isinstance(e39.get('error'), str)
+          and isinstance(e39.get('serverTime'), int),
+          f'status={code}')
+
+    # 40. /data 错误体一致性：404（节点不存在）与 400（目录节点）均为
+    #     ErrorResponse 形态（error 非空字符串 + serverTime int）
+    code_a, _, raw_a = req_raw('GET', '/data/9999', token=tok)
+    code_b, _, raw_b = req_raw('GET', '/data/1', token=tok)
+    ba = json.loads(raw_a) if raw_a else {}
+    bb = json.loads(raw_b) if raw_b else {}
+    check('/data 404/400 错误体含 serverTime', code_a == 404 and code_b == 400
+          and isinstance(ba.get('error'), str) and isinstance(ba.get('serverTime'), int)
+          and isinstance(bb.get('error'), str) and isinstance(bb.get('serverTime'), int),
+          f'404 keys={sorted(ba)} 400 keys={sorted(bb)}')
 
     print(f'\n结果：{len(passed)} passed, {len(failed)} failed')
     sys.exit(0 if not failed else 1)

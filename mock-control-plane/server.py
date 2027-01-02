@@ -8,12 +8,16 @@
   POST /devices/heartbeat  {deviceId} (Bearer deviceToken) -> {status, serverTime}
   GET  /devices            -> 全量设备快照（联调观测用）
   GET  /namespace[?since=N] (Bearer deviceToken)           -> {version, mode, nodes}  H2 元数据
+        契约对齐（A-11）：since 须为整数（openapi type: integer），非法值返回 400 +
+        ErrorResponse 语义 body——服务端不崩溃，客户端脏游标也能拿到明确错误
   GET  /data/<nodeId>       (Bearer deviceToken)           -> 文件内容（H4 分片下载，支持 Range）
        无 Range 全量 200；Range: bytes=start-end -> 206 Partial Content（end 可空=到文件尾）
        响应头：ETag / X-Content-Sha256（全文件 sha256）/ Content-Range / Accept-Ranges
        file 节点的 /namespace JSON 亦携带 sha256 字段（客户端从元数据取期望校验值）
    POST /admin/namespace/delete   {id}                      -> 节点墓碑（级联子树）+ 版本推进（P0-1 删除语义用例）
    POST /admin/namespace/rollback {version}                 -> 服务端版本回退（模拟重置，P0-1 游标保护用例）
+        契约对齐（A-11）：id/version 是 openapi required 的 integer 字段——缺失/非整数
+        （bool/float/字符串）返回 400 + ErrorResponse，禁止隐式 id=0→404 或隐式回退到 v0
    POST /admin/namespace/add-file {name, size, parentId?, sha256Override?}
         -> 注入边界测试文件（0B/1B/块±1B 等），版本推进；sha256Override 可伪造元数据
            sha（客户端下载后必须检出不匹配，负向用例专用）
@@ -259,7 +263,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == '/admin/namespace/delete':
-            node_id = int(payload.get('id', 0))
+            # A-11 对齐：DeleteRequest required=[id] 且 type: integer——缺失/非整数
+            # （bool/float/字符串）→ 400 + ErrorResponse，不再隐式按 id=0 走 404，
+            # 也不会因 int('abc') 抛异常崩掉连接
+            raw_id = payload.get('id')
+            if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+                self._json(400, {'error': 'id (integer) is required',
+                                 'serverTime': now_ms()})
+                return
+            node_id = raw_id
             result = tombstone_node(node_id)
             if result is None:
                 self._json(404, {'error': f'node {node_id} not found',
@@ -270,7 +282,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == '/admin/namespace/rollback':
-            target_version = int(payload.get('version', 0))
+            # A-11 对齐：RollbackRequest required=[version] 且 type: integer——
+            # 缺 version 不得隐式回退到 v0（版本回退是游标保护敏感操作），非整数 → 400
+            raw_version = payload.get('version')
+            if not isinstance(raw_version, int) or isinstance(raw_version, bool):
+                self._json(400, {'error': 'version (integer) is required',
+                                 'serverTime': now_ms()})
+                return
+            target_version = raw_version
             result = rollback_namespace(target_version)
             print(f'[admin] rollback namespace version '
                   f'{result["previous"]} -> {result["version"]}')
@@ -296,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {'ok': True, 'serverTime': now_ms(), **result})
             return
 
-        self._json(404, {'error': 'not found'})
+        self._json(404, {'error': 'not found', 'serverTime': now_ms()})
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -320,7 +339,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {'error': 'unauthorized', 'serverTime': now_ms()})
                 return
             qs = parse_qs(parsed.query)
-            since = int(qs.get('since', ['0'])[0])
+            raw_since = qs.get('since', ['0'])[0]
+            try:
+                since = int(raw_since)
+            except ValueError:
+                # A-11 对齐：契约 since 为 integer——非整数游标 → 400 + ErrorResponse
+                # （原实现 int() 直接抛异常连接被掐断，客户端拿不到任何 HTTP 响应）
+                self._json(400, {'error': f'since must be an integer, got {raw_since!r}',
+                                 'serverTime': now_ms()})
+                return
             with LOCK:
                 if since <= 0:
                     # 全量只返回活节点（重拉不需要墓碑）
@@ -346,10 +373,13 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 node = next((n for n in NAMESPACE_NODES if n['id'] == node_id), None)
                 if node is None or node.get('deleted'):
-                    self._json(404, {'error': f'node {node_id} not found'})
+                    # A-11 对齐：错误体补 serverTime（ErrorResponse 形态与 401 分支统一）
+                    self._json(404, {'error': f'node {node_id} not found',
+                                     'serverTime': now_ms()})
                     return
                 if node['type'] != 'file':
-                    self._json(400, {'error': f'node {node_id} is not a file'})
+                    self._json(400, {'error': f'node {node_id} is not a file',
+                                     'serverTime': now_ms()})
                     return
                 data = file_data(node)
                 sha = file_sha(node)
@@ -385,7 +415,7 @@ class Handler(BaseHTTPRequestHandler):
                              'namespaceVersion': NAMESPACE_VERSION,
                              'tombstones': tombs})
             return
-        self._json(404, {'error': 'not found'})
+        self._json(404, {'error': 'not found', 'serverTime': now_ms()})
 
     def log_message(self, fmt: str, *args) -> None:
         pass  # 自定义 print 已覆盖关键日志，抑制默认访问日志噪音

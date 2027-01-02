@@ -4,6 +4,9 @@
 以 docs/openapi.yaml 为单一事实源，对 mock-control-plane/server.py 逐端点验证：
 - 正例：状态码 + 响应必需字段/类型
 - 负例：错误 token→401、缺失必填字段→4xx、namespace 版本回退语义
+- A-11 对齐补测：register/heartbeat/namespace/delete/rollback 的参数校验严格负例
+  （400 + ErrorResponse：deviceName/platform 缺失或非字符串、deviceId 与 token 不匹配、
+  since/id/version 非整数）与 /data 400/404 错误体的 ErrorResponse 语义（含 serverTime）
 
 补充：POST /admin/namespace/add-file 仅在 mock 中实现，**故意不纳入**
 生产契约（docs/openapi.yaml 的描述里已标注）；本脚本末尾以「mock 约定端点」
@@ -313,16 +316,53 @@ def run_checks(base_url, endpoints, schemas_required):
         record(name, ok, detail)
         register_resp = resp if ok else None
 
-        # 负例：缺失必填字段 deviceName
-        name = "POST /devices/register -- 负例（缺失 deviceName）"
+        # 负例：缺失必填字段 deviceName（A-11：契约已定义 400，严格断言 + ErrorResponse）
+        name = "POST /devices/register -- 负例（缺失 deviceName -> 400）"
         status, resp, _ = http_request(
             base_url, "POST", "/devices/register",
             body={"platform": "harmonyos"},
         )
-        if status == 200:
-            record(name, False, f"mock 未校验必填字段（openapi 标注 required），status={status}")
-        else:
-            record(name, True, f"status={status}（4xx 符合契约）")
+        ok = status == 400
+        detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=400, error + serverTime typed"
+            else:
+                ok = False; detail += f", {why}"
+        record(name, ok, detail)
+
+        # 负例：缺失必填字段 platform（A-11 补：required=[deviceName, platform] 双向）
+        name = "POST /devices/register -- 负例（缺失 platform -> 400）"
+        status, resp, _ = http_request(
+            base_url, "POST", "/devices/register",
+            body={"deviceName": "contract-neg"},
+        )
+        ok = status == 400
+        detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=400, error + serverTime typed"
+            else:
+                ok = False; detail += f", {why}"
+        record(name, ok, detail)
+
+        # 负例：deviceName 非字符串类型（A-11 补：契约 type: string）
+        name = "POST /devices/register -- 负例（deviceName 非字符串 -> 400）"
+        status, resp, _ = http_request(
+            base_url, "POST", "/devices/register",
+            body={"deviceName": 123, "platform": "harmonyos"},
+        )
+        ok = status == 400
+        detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=400, error + serverTime typed"
+            else:
+                ok = False; detail += f", {why}"
+        record(name, ok, detail)
     else:
         record("POST /devices/register -- 契约缺失", False, "openapi.yaml 中未定义此端点")
 
@@ -376,6 +416,26 @@ def run_checks(base_url, endpoints, schemas_required):
                 ok = False
                 detail += f", {why}"
         record(name, ok, detail)
+
+        # 负例：有效 token + deviceId 与 token 不匹配 -> 401（A-11 补：契约 401
+        # 描述「token 无效或 deviceId 不匹配」，不匹配分支此前漏测）
+        if device_token and device_id:
+            name = "POST /devices/heartbeat -- 负例（deviceId 与 token 不匹配 -> 401）"
+            status, resp, _ = http_request(
+                base_url, "POST", "/devices/heartbeat",
+                headers={"Authorization": f"Bearer {device_token}"},
+                body={"deviceId": "dev-mismatch-000000"},
+            )
+            ok = status == 401
+            detail = f"status={status}"
+            if ok:
+                body_ok, why = error_body_ok(resp)
+                if body_ok:
+                    detail = "status=401, error + serverTime typed"
+                else:
+                    ok = False
+                    detail += f", {why}"
+            record(name, ok, detail)
     else:
         record("POST /devices/heartbeat -- 契约缺失", False, "openapi.yaml 中未定义此端点")
 
@@ -460,6 +520,33 @@ def run_checks(base_url, endpoints, schemas_required):
                 ok = False
                 detail += f", {why}"
         record(name, ok, detail)
+
+        # 负例：since 非整数 -> 400 + 服务不崩（A-11 补：契约 type: integer；
+        # 旧实现 int() 抛异常掐断连接，客户端拿不到任何 HTTP 响应）
+        if device_token:
+            name = "GET /namespace?since=abc -- 负例（非整数游标 -> 400，服务不崩）"
+            status, resp, _ = http_request(
+                base_url, "GET", "/namespace?since=abc",
+                headers={"Authorization": f"Bearer {device_token}"},
+            )
+            ok = status == 400
+            detail = f"status={status}"
+            if ok:
+                body_ok, why = error_body_ok(resp)
+                if not body_ok:
+                    ok = False; detail += f", {why}"
+                else:
+                    st2, r2, _ = http_request(
+                        base_url, "GET", "/namespace?since=0",
+                        headers={"Authorization": f"Bearer {device_token}"},
+                    )
+                    if st2 == 200 and isinstance(r2, dict) and r2.get("mode") == "full":
+                        detail = ("status=400, error + serverTime typed; "
+                                  "随后 since=0 仍 200 mode=full（服务器未崩）")
+                    else:
+                        ok = False
+                        detail += f", 400 后 since=0 status={st2}（疑服务已崩）"
+            record(name, ok, detail)
     else:
         record("GET /namespace -- 契约缺失", False, "openapi.yaml 中未定义此端点")
         namespace_version = None
@@ -599,33 +686,37 @@ def run_checks(base_url, endpoints, schemas_required):
             record(name, ok, detail)
 
             # 负例：非 file 类型节点（/photos=2 为 dir）-> 400
-            name = "GET /data/2 -- 负例（非 file 节点 -> 400）"
+            # A-11 强化：错误体按 ErrorResponse 语义校验（error + serverTime，
+            # 与 401 分支错误体形态统一）
+            name = "GET /data/2 -- 负例（非 file 节点 -> 400 + ErrorResponse）"
             status, resp, _ = http_request(
                 base_url, "GET", "/data/2",
                 headers={"Authorization": f"Bearer {device_token}"},
             )
             ok = status == 400
             detail = f"status={status}"
-            if ok and resp is not None:
-                if not isinstance(resp, dict) or "error" not in resp:
-                    ok = False
-                    detail += ", error field missing"
+            if ok:
+                body_ok, why = error_body_ok(resp)
+                if body_ok:
+                    detail = "status=400, error + serverTime typed"
                 else:
-                    detail = "status=400, error field present"
+                    ok = False; detail += f", {why}"
             record(name, ok, detail)
 
             # 负例：不存在节点 -> 404
-            name = "GET /data/9999 -- 负例（不存在节点 -> 404）"
+            name = "GET /data/9999 -- 负例（不存在节点 -> 404 + ErrorResponse）"
             status, resp, _ = http_request(
                 base_url, "GET", "/data/9999",
                 headers={"Authorization": f"Bearer {device_token}"},
             )
             ok = status == 404
             detail = f"status={status}"
-            if ok and resp is not None:
-                if not isinstance(resp, dict) or "error" not in resp:
-                    ok = False
-                    detail += ", error field missing"
+            if ok:
+                body_ok, why = error_body_ok(resp)
+                if body_ok:
+                    detail = "status=404, error + serverTime typed"
+                else:
+                    ok = False; detail += f", {why}"
             record(name, ok, detail)
         else:
             record("GET /data/{nodeId} -- 正例", False, "注册失败，无 token")
@@ -653,7 +744,7 @@ def run_checks(base_url, endpoints, schemas_required):
                 detail = "status=200, all required fields present"
         record(name, ok, detail)
 
-        # 负例：不存在节点 -> 404
+        # 负例：不存在节点 -> 404（A-11 强化：ErrorResponse 语义校验）
         name = "POST /admin/namespace/delete -- 负例（不存在节点 -> 404）"
         status, resp, _ = http_request(
             base_url, "POST", "/admin/namespace/delete",
@@ -661,6 +752,46 @@ def run_checks(base_url, endpoints, schemas_required):
         )
         ok = status == 404
         detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=404, error + serverTime typed"
+            else:
+                ok = False; detail += f", {why}"
+        record(name, ok, detail)
+
+        # 负例：id 缺失 -> 400（A-11 补：DeleteRequest required=[id]，旧实现
+        # 隐式按 id=0 走 404，required 校验语义不符）
+        name = "POST /admin/namespace/delete -- 负例（id 缺失 -> 400）"
+        status, resp, _ = http_request(
+            base_url, "POST", "/admin/namespace/delete",
+            body={},
+        )
+        ok = status == 400
+        detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=400, error + serverTime typed"
+            else:
+                ok = False; detail += f", {why}"
+        record(name, ok, detail)
+
+        # 负例：id 非整数 -> 400（A-11 补：type: integer；旧实现 int('abc')
+        # 抛异常掐断连接、float 被静默截断）
+        name = "POST /admin/namespace/delete -- 负例（id 非整数 -> 400）"
+        status, resp, _ = http_request(
+            base_url, "POST", "/admin/namespace/delete",
+            body={"id": "abc"},
+        )
+        ok = status == 400
+        detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=400, error + serverTime typed"
+            else:
+                ok = False; detail += f", {why}"
         record(name, ok, detail)
     else:
         record("POST /admin/namespace/delete -- 契约缺失", False, "openapi.yaml 中未定义此端点")
@@ -684,6 +815,23 @@ def run_checks(base_url, endpoints, schemas_required):
                     break
             if ok:
                 detail = "status=200, all required fields present"
+        record(name, ok, detail)
+
+        # 负例：version 缺失 -> 400（A-11 补：RollbackRequest required=[version]，
+        # 且版本回退是游标保护敏感操作——旧实现隐式回退到 v0 并返回 200）
+        name = "POST /admin/namespace/rollback -- 负例（version 缺失 -> 400）"
+        status, resp, _ = http_request(
+            base_url, "POST", "/admin/namespace/rollback",
+            body={},
+        )
+        ok = status == 400
+        detail = f"status={status}"
+        if ok:
+            body_ok, why = error_body_ok(resp)
+            if body_ok:
+                detail = "status=400, error + serverTime typed"
+            else:
+                ok = False; detail += f", {why}"
         record(name, ok, detail)
     else:
         record("POST /admin/namespace/rollback -- 契约缺失", False, "openapi.yaml 中未定义此端点")
