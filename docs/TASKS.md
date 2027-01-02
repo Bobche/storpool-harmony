@@ -2,6 +2,7 @@
 
 - 生成：B-2（羲和），初始基线 `main` = `f934766`（2026-12-22）
 - 更新：B/C 六个分支合并入 main 后同步于 `main` = `94c0cb1`（2027-01-02，共 59 个提交，含合并提交）
+- 更新：round 8 合入后同步于 `main` = `8a392b0`（2027-01-02，C-7：新增 A-4 `20b335e`/`dd02936`、B-7 `8a392b0`/`ab96400`）
 - 证据来源：`git log --oneline origin/main` + `git show --name-only` + `git merge-base --is-ancestor`
 - 规则：**只列 git 可证实的落地项**；任务号只在提交信息或受版本控制的文件里出现过才算有定义；缺号标「无定义（待裁决）」，**不臆造任务内容**。
 - 复现命令：
@@ -41,6 +42,8 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 | P2-5（移植） | `build.sh --doctor` 三机环境自诊断（移植 `5dd2d65` 的 `doctor()`，该分支不合并） | `2fb0cf1` | `build.sh` | 已入 main |
 | P2-4（移植） | 契约用例 25 → 27：开放 Range 到文件尾、sha256/ETag 与 `/namespace` 交叉核对（移植 `904d692` 的 2 条断言，该分支不合并） | `325ede2` | `tools/contract_check.py` | 已入 main |
 | A-3 | A-3 回归修复（SELFTEST_CASES 24→27 + --phase http 退出码） | `9bce11b`（合并 `9294483`） | `e2e/e2e.py` | 已入 main |
+| A-4 | bep-protocol K8 请求/响应匹配表（`PendingRegistry`：id→oneshot 等待者，完成/超时/断连清理）+ K9 Ping/Pong 保活（入站 Ping 自动回同 id Pong，`send_ping`/`keepalive`/`is_keepalive_expired`，默认 10s 超时/30s 间隔；新增 `Ping{id}` 载荷、`MessageType::Pong=8`、帧头 `encode_header`/`decode_header`） | `dd02936`（合并 `20b335e`） | `rust/vendor/bep-protocol/src/connection.rs`、`handshake.rs`、`messages/mod.rs`、`messages/tests.rs` | 已入 main（bep 单测 27 passed） |
+| B-7 | DEBT §六 #14 修复：`ensureRegistration` 有限次指数退避重试（最多 4 次含首次、base 800ms 翻倍、上限 8s）+ 销毁标记/并发注册守卫；`DeviceIdentity.load` 外层异常保护，`loadTokenFromAsset` 仅 not-found 返回空串、读取失败抛 Error，区分「读取失败」与「未注册」 | `ab96400`（合并 `8a392b0`） | `entry/src/main/ets/viewmodel/StorPoolViewModel.ets`、`entry/src/main/ets/model/DeviceIdentity.ets` | 已入 main |
 
 补充（无任务号，但属于同一批提交，供核对）：`8c02ad2`（NAPI sha256 0 字节 ArrayBuffer UB）、`c076a59`（ArkTS `throw err` → `throw new Error()`）、`b8fa9d1`（mock register 必填校验 `required=[deviceName, platform]`）、`a1e354e`（H4 边界用例入库，selftest 用例 19–24）、`6267162`（`SELFTEST_CASES` 18→24）、`2640863`（P0-1b 收敛补丁 + NamespaceStore sha256 列迁移）。
 
@@ -60,9 +63,13 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 
 > 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
 
-## 3. 提交一览（`origin/main`，64 条，按时间倒序；截至 `9294483`，本文档提交自身不列入）
+## 3. 提交一览（`origin/main`，68 条，按时间倒序；截至 `8a392b0`，本文档提交自身不列入，round 8 文档同步提交 `d7012cf`/`8aa21ad` 同理未列）
 
 ```
+8a392b0 2027-01-02 merge: fix/registration-backoff——B-7 DEBT #14 注册退避重试 + 身份读取失败保护
+ab96400 2027-01-02 fix(registration): 注册失败指数退避重试并区分身份读取失败
+20b335e 2027-01-02 merge: feat/bep-ping-pong-matching——A-4 K8 请求/响应匹配表 + K9 Ping/Pong 保活
+dd02936 2027-01-02 feat(bep): K9 Ping/Pong 保活 + K8 请求/响应匹配表
 9294483 2027-01-02 merge: fix/e2e-selftest-cases-and-http-exit——A-3 回归修复（SELFTEST_CASES 24→27 + --phase http 退出码）
 9bce11b 2027-01-02 fix(e2e): SELFTEST_CASES 24→27 并修 --phase http 全过仍 exit=1
 325ede2 2027-01-02 test(contract): 补 2 条契约用例（开放 Range 到文件尾、sha256/ETag 元数据交叉核对）
@@ -131,7 +138,7 @@ dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册�
 
 > 计数口径：`git rev-list --count origin/main` = 59（全部）；`--first-parent` = 27；`--no-merges` = 40。
 >
-> 本节前 15 条为 B/C 六个分支合并后新增的提交（2027-01-02），其后 46 条为初始基线 `f934766` 及更早的提交一览。
+> 本节前 19 条为 round 7/8 新增的提交（2027-01-02；顶部 4 条为 round 8 的 A-4/B-7 业务链，其余 15 条为 B/C 六个分支合并后新增），其后 46 条为初始基线 `f934766` 及更早的提交一览。
 > 合并提交（`Merge branch ...`）按 `--no-ff` 生成，用于保留各分支溯源；分支原始提交（`1a1ee2d`/`03de9be`/`64b899e`/`f12e147`/`b4bfadd`/`56a1b85`/`7c82189`）均可由
 > `git merge-base --is-ancestor <sha> origin/main` 验证已入 main。
 

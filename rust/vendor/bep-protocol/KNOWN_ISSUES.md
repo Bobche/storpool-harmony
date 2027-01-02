@@ -56,8 +56,8 @@
 ### Required for BEP v1 Compliance
 - [ ] **LZ4 Compression** - Messages should support LZ4 compression
 - [ ] **Message Pipelining** - Allow multiple in-flight requests
-- [ ] **Proper Request Matching** - Match responses to requests correctly
-- [ ] **Ping/Pong Keepalive** - Connection keepalive mechanism
+- [x] **Proper Request Matching** - Match responses to requests correctly — implemented 2027-01-02: `PendingRegistry` (`connection.rs:81`) maps message id → oneshot waiter; entries are removed on completion, `send_request` timeout, or connection close (`Drop`), preventing mismatched responses and leaks (commit `dd02936`, merged `20b335e`). Unit tests: 27 total in the crate (`messages/tests.rs` 12 + `connection.rs` 8 + `handshake.rs` 7), 27 passed.
+- [x] **Ping/Pong Keepalive** - Connection keepalive mechanism — implemented 2027-01-02: inbound Ping auto-replies a same-id Pong (new `MessageType::Pong = 8`); outbound `send_ping(timeout)` / `keepalive()` / `is_keepalive_expired()` (`connection.rs:510/:633/:643`), defaults 10 s response timeout / 30 s interval; new `Ping{id}` payload plus frame helpers `encode_header`/`decode_header` (`messages/mod.rs:410/:419`). Same commit `dd02936` / merge `20b335e`; counted in the 27 passed above.
 - [ ] **ClusterConfig Handling** - Full cluster config exchange
 - [ ] **Protocol Version Negotiation** - Verify BEP version compatibility
 
@@ -109,13 +109,13 @@
 ### High Priority
 1. [x] Implement proper protobuf encoding (use `prost`) — Hello now uses prost::Message derive (2026-06-02)
 2. [x] Add LZ4 compression support — write side compression added in syncthing-net connection I/O (2026-06-02)
-3. [ ] Fix request/response matching
+3. [x] Fix request/response matching — via `PendingRegistry`, see Missing Features (2027-01-02, commit `dd02936` / merge `20b335e`)
 4. [ ] Add integration tests with real Syncthing
 5. [ ] Verify protocol compliance
 
 ### Medium Priority
 1. [ ] Add message pipelining
-2. [ ] Implement keepalive (ping/pong)
+2. [x] Implement keepalive (ping/pong) — `send_ping`/`keepalive`/auto-Pong, see Missing Features (2027-01-02, commit `dd02936` / merge `20b335e`)
 3. [ ] Add proper error recovery
 4. [ ] Improve logging and diagnostics
 
