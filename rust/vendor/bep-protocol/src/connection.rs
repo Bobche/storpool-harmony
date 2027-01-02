@@ -40,6 +40,88 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = DEFAULT_MESSAGE_TIMEOUT;
 /// 保活 Ping 的默认发送间隔。
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
+// ============================================
+// K17: 入站帧速率限制（DoS 面）
+// ============================================
+
+/// 入站帧速率限制默认窗口。
+pub const DEFAULT_INBOUND_RATE_WINDOW: Duration = Duration::from_secs(1);
+
+/// 默认窗口内允许的入站帧上限。取值刻意宽松（2000 帧/秒），正常同步流量
+/// 不会触发，仅拦截单方连接上的帧洪水。
+pub const DEFAULT_INBOUND_MAX_FRAMES: u64 = 2000;
+
+/// 可配置的入站帧速率限制（K17）。
+///
+/// 固定窗口计数：每 `window` 时段内至多接受 `max_frames` 个入站帧；超限
+/// 立即返回 protocol 错误并断开连接/拒绝继续处理（reader 停用、pending
+/// 清理、状态置 `Disconnected`）。默认 [`DEFAULT_INBOUND_MAX_FRAMES`] 帧 /
+/// [`DEFAULT_INBOUND_RATE_WINDOW`]，正常用量不受影响。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundRateLimit {
+    /// 窗口内允许的入站帧上限（`u64::MAX` 表示不限制）。
+    pub max_frames: u64,
+    /// 速率限制窗口长度。
+    pub window: Duration,
+}
+
+impl Default for InboundRateLimit {
+    fn default() -> Self {
+        Self {
+            max_frames: DEFAULT_INBOUND_MAX_FRAMES,
+            window: DEFAULT_INBOUND_RATE_WINDOW,
+        }
+    }
+}
+
+impl InboundRateLimit {
+    /// 不限速的显式构造（特殊场景/压测）。
+    pub fn disabled() -> Self {
+        Self {
+            max_frames: u64::MAX,
+            window: DEFAULT_INBOUND_RATE_WINDOW,
+        }
+    }
+}
+
+/// 固定窗口的入站帧计数器（[`InboundRateLimit`] 的执行体）。
+#[derive(Debug, Clone)]
+struct FrameRateLimiter {
+    config: InboundRateLimit,
+    window_started: Instant,
+    seen: u64,
+}
+
+impl FrameRateLimiter {
+    fn new(config: InboundRateLimit) -> Self {
+        Self {
+            config,
+            window_started: Instant::now(),
+            seen: 0,
+        }
+    }
+
+    /// 登记一个入站帧。超出窗口配额时返回 protocol 错误（K17）。
+    /// 违规后不改窗：后续帧继续被拒绝，直到连接被关闭。
+    fn note_frame(&mut self, now: Instant) -> Result<()> {
+        if self.config.max_frames == u64::MAX {
+            return Ok(());
+        }
+        if now.duration_since(self.window_started) >= self.config.window {
+            self.window_started = now;
+            self.seen = 0;
+        }
+        self.seen += 1;
+        if self.seen > self.config.max_frames {
+            return Err(SyncthingError::protocol(format!(
+                "inbound frame rate limit exceeded: {} frames within {:?} (limit {})",
+                self.seen, self.config.window, self.config.max_frames
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// BEP连接结构
 ///
 /// 封装底层TCP连接，提供BEP协议支持
@@ -50,8 +132,8 @@ pub struct BepRawConnection {
     read_half: Arc<Mutex<tcp::OwnedReadHalf>>,
     /// 底层流：写半部（与各等待者并发写头/载荷，永不与读互阻）
     write_half: Arc<Mutex<tcp::OwnedWriteHalf>>,
-    /// 连接状态
-    state: RwLock<ConnectionState>,
+    /// 连接状态（K12：Arc 共享给 reader 任务，断链/限速时同步流转）
+    state: Arc<RwLock<ConnectionState>>,
     /// 连接统计
     stats: Arc<RwLock<ConnectionStats>>,
     /// 远程地址
@@ -82,6 +164,8 @@ pub struct BepRawConnection {
     reader_started: AtomicBool,
     /// K7 共享 reader 任务句柄（Drop 时 abort 释放共享子状态）。
     shared_reader: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    /// K17 入站帧速率限制计数器（reader 任务与手动帧处理路径共享）。
+    rate: Arc<RwLock<FrameRateLimiter>>,
 }
 
 /// 请求/响应与 Ping/Pong 的匹配表（K8/K9）。
@@ -177,6 +261,10 @@ struct ReaderHandle {
     reader: Arc<AtomicBool>,
     reader_error: Arc<RwLock<Option<String>>>,
     unconsumed: Arc<parking_lot::Mutex<VecDeque<(u8, MessageType, Vec<u8>)>>>,
+    /// K12：reader 观察到断链/致命错误时同步连接状态机。
+    state: Arc<RwLock<ConnectionState>>,
+    /// K17：每个入站帧先过入站速率限制，超限停用 reader 并断开连接。
+    rate: Arc<RwLock<FrameRateLimiter>>,
 }
 
 impl ReaderHandle {
@@ -232,6 +320,17 @@ impl ReaderHandle {
         msg_type: MessageType,
         payload: &[u8],
     ) -> Result<bool> {
+        // K17：入站帧统一先过速率限制。超限即拒绝继续处理——停 reader、
+        // 清等待者、状态置 Disconnected，并把原因写入 reader_error，使
+        // 在途等待者经 Closed 感知真实断链原因。
+        if let Err(limit_err) = self.rate.write().note_frame(Instant::now()) {
+            *self.reader_error.write() = Some(limit_err.to_string());
+            self.reader.store(false, Ordering::SeqCst);
+            *self.state.write() = ConnectionState::Disconnected;
+            self.pending.clear();
+            debug!("inbound rate limit tripped: {}", limit_err);
+            return Err(limit_err);
+        }
         match msg_type {
             MessageType::Ping => {
                 let ping: Ping = decode_message(payload)?;
@@ -268,15 +367,23 @@ impl ReaderHandle {
         Ok(())
     }
 
-    /// K7 唯一读取循环：运行到流错误、解码失败或外部停止。退出时记录
-    /// 原因并清空匹配表——与旧实现“等待方读错误 → `pending.clear()`”
+    /// K7 唯一读取循环：运行到流错误、解码失败、速率超限或外部停止。退出时
+    /// 记录原因并清空匹配表——与旧实现“等待方读错误 → `pending.clear()`”
     /// 的断开清理语义一致，等待方将以 `Closed` 感知。
+    ///
+    /// K12：reader 观察到的断链/致命错误必须同步进连接状态机——状态置
+    /// `Disconnected`、`is_alive()` 随即为 false，上层后续发送快速失败而非
+    /// 在半死流上等待超时；并 shutdown 写半部向对端及时发出 FIN。
     async fn run(self) {
         while self.reader.load(Ordering::SeqCst) {
             if let Err(e) = self.read_and_dispatch().await {
                 *self.reader_error.write() = Some(e.to_string());
                 self.reader.store(false, Ordering::SeqCst);
+                *self.state.write() = ConnectionState::Disconnected;
                 self.pending.clear();
+                let mut write_half = self.write_half.lock().await;
+                let _ = write_half.shutdown().await;
+                drop(write_half);
                 debug!("pipelined reader stopped: {}", e);
                 break;
             }
@@ -325,16 +432,22 @@ impl BepRawConnection {
         let reader = Arc::new(AtomicBool::new(true));
         let reader_error = Arc::new(RwLock::new(None));
         let unconsumed = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
+        // K12：状态机 Arc 化供 reader 任务同步；K17：默认宽松限速。
+        let state = Arc::new(RwLock::new(ConnectionState::ProtocolHandshakeComplete));
+        let rate = Arc::new(RwLock::new(FrameRateLimiter::new(InboundRateLimit::default())));
 
         let conn = Arc::new(Self {
             id,
             read_half: Arc::new(Mutex::new(read_half)),
             write_half: Arc::new(Mutex::new(write_half)),
-            state: RwLock::new(ConnectionState::ProtocolHandshakeComplete),
+            state,
             stats: stats.clone(),
             remote_addr,
             local_addr,
             conn_type: ConnectionType::Outgoing,
+            // K12：Hello 载荷不含设备 ID——device_id 由上层（TLS/传输层
+            // 对端身份）经 set_device_id 注入；握手完成判定只依赖
+            // 状态机 + remote_hello（见 is_hello_complete）。
             device_id: RwLock::new(None),
             remote_hello: RwLock::new(Some(remote_hello.clone())),
             last_activity,
@@ -346,6 +459,7 @@ impl BepRawConnection {
             unconsumed,
             reader_started: AtomicBool::new(false),
             shared_reader: parking_lot::Mutex::new(None),
+            rate,
         });
 
         info!(
@@ -396,16 +510,21 @@ impl BepRawConnection {
         let reader = Arc::new(AtomicBool::new(true));
         let reader_error = Arc::new(RwLock::new(None));
         let unconsumed = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
+        // K12：状态机 Arc 化供 reader 任务同步；K17：默认宽松限速。
+        let state = Arc::new(RwLock::new(ConnectionState::ProtocolHandshakeComplete));
+        let rate = Arc::new(RwLock::new(FrameRateLimiter::new(InboundRateLimit::default())));
 
         let conn = Arc::new(Self {
             id,
             read_half: Arc::new(Mutex::new(read_half)),
             write_half: Arc::new(Mutex::new(write_half)),
-            state: RwLock::new(ConnectionState::ProtocolHandshakeComplete),
+            state,
             stats: stats.clone(),
             remote_addr,
             local_addr,
             conn_type: ConnectionType::Incoming,
+            // K12：device_id 由上层注入（见 connect() 同注释），握手完成
+            // 判定只依赖状态机 + remote_hello。
             device_id: RwLock::new(None),
             remote_hello: RwLock::new(Some(remote_hello.clone())),
             last_activity,
@@ -417,6 +536,7 @@ impl BepRawConnection {
             unconsumed,
             reader_started: AtomicBool::new(false),
             shared_reader: parking_lot::Mutex::new(None),
+            rate,
         });
 
         info!(
@@ -518,11 +638,29 @@ impl BepRawConnection {
     }
 
     /// 检查Hello交换是否完成
+    ///
+    /// K12：判定与 Hello 整合结果强一致——状态机已越过协议握手阶段，
+    /// 且 `remote_hello` 确实持有对端 Hello（防御任何只推进状态而未
+    /// 落 Hello 的路径；`connect`/`accept` 正常路径下两者同步成立）。
     pub fn is_hello_complete(&self) -> bool {
         matches!(
             self.state(),
             ConnectionState::ProtocolHandshakeComplete | ConnectionState::ClusterConfigComplete
-        )
+        ) && self.remote_hello.read().is_some()
+    }
+
+    /// K17：配置本连接的入站帧速率限制（窗口/上限）。超限帧将被拒绝，
+    /// reader 停止、连接状态置 `Disconnected`。配置后计数窗口重置。
+    pub fn set_inbound_rate_limit(&self, limit: InboundRateLimit) {
+        let mut rate = self.rate.write();
+        rate.config = limit;
+        rate.window_started = Instant::now();
+        rate.seen = 0;
+    }
+
+    /// K17：读取当前入站帧速率限制配置。
+    pub fn inbound_rate_limit(&self) -> InboundRateLimit {
+        self.rate.read().config
     }
 
     // ============================================
@@ -588,6 +726,8 @@ impl BepRawConnection {
             reader: Arc::clone(&self.reader),
             reader_error: Arc::clone(&self.reader_error),
             unconsumed: Arc::clone(&self.unconsumed),
+            state: Arc::clone(&self.state),
+            rate: Arc::clone(&self.rate),
         }
     }
 
@@ -632,10 +772,26 @@ impl BepRawConnection {
         }
     }
 
+    /// K12：出站守卫——连接状态机处于终态（断开中/已断开/错误）时快速
+    /// 返回连接错误，不再向已死的流写帧或挂起至超时。活跃态判定与
+    /// [`Self::is_alive`] 一致，不改变既有正常路径语义。
+    fn ensure_sendable(&self) -> Result<()> {
+        if self.is_alive() {
+            Ok(())
+        } else {
+            Err(SyncthingError::connection(format!(
+                "connection {} is not active (state: {:?})",
+                self.id,
+                self.state()
+            )))
+        }
+    }
+
     /// 主动发送 Ping 并等待同 id 的 Pong，超时可配置（K9）。
     ///
     /// K7：可与多条 Request 并发在途，由共享 reader 按 id 分发，互不串扰。
     pub async fn send_ping(&self, timeout: Duration) -> Result<Ping> {
+        self.ensure_sendable()?;
         self.ensure_shared_reader();
         let id = self.alloc_ping_id();
         let rx = self.pending.register_ping(id);
@@ -710,6 +866,7 @@ impl BepRawConnection {
     /// 可在同一连接上并发调用多条（K7 流水线）：响应乱序返回时仍按 id
     /// 匹配到各自的等待者，超时/取消不丢帧、不串包。
     pub async fn send_request(&self, mut request: Request, timeout: Duration) -> Result<Response> {
+        self.ensure_sendable()?;
         self.ensure_shared_reader();
         let id = self.alloc_request_id();
         request.id = id;
@@ -814,12 +971,14 @@ impl BepRawConnection {
         let reader = Arc::new(AtomicBool::new(true));
         let reader_error = Arc::new(RwLock::new(None));
         let unconsumed = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
+        let state = Arc::new(RwLock::new(ConnectionState::Connected));
+        let rate = Arc::new(RwLock::new(FrameRateLimiter::new(InboundRateLimit::default())));
         let (read_half, write_half) = stream.into_split();
         Arc::new(Self {
             id: uuid::Uuid::new_v4(),
             read_half: Arc::new(Mutex::new(read_half)),
             write_half: Arc::new(Mutex::new(write_half)),
-            state: RwLock::new(ConnectionState::Connected),
+            state: state.clone(),
             stats: stats.clone(),
             remote_addr,
             local_addr,
@@ -835,6 +994,7 @@ impl BepRawConnection {
             unconsumed: unconsumed.clone(),
             reader_started: AtomicBool::new(false),
             shared_reader: parking_lot::Mutex::new(None),
+            rate: rate.clone(),
         })
     }
 
@@ -1245,5 +1405,306 @@ mod tests {
 
         client.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    // ---- K12: Hello 交换整合与连接状态流转 ----
+
+    /// K12：`connect`/`accept` 完成 Hello 交换后，状态机、`remote_hello`、
+    /// `device_id` 访问器与握手完成判定必须一致（双向）。
+    #[tokio::test]
+    async fn test_k12_hello_exchange_integrates_connection_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (conn, hello) =
+                BepRawConnection::accept(sock, "server-device", "syncthing-go", "1.27.0")
+                    .await
+                    .expect("accept should exchange hello");
+            assert_eq!(hello.device_name, "client-device");
+            (
+                conn.state(),
+                conn.is_hello_complete(),
+                conn.remote_hello().map(|h| h.device_name),
+                conn.device_id(),
+            )
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (client, remote_hello) =
+            BepRawConnection::connect(sock, "client-device", "syncthing-rust", "0.1.0")
+                .await
+                .expect("connect should exchange hello");
+
+        assert_eq!(remote_hello.device_name, "server-device");
+        assert_eq!(client.state(), ConnectionState::ProtocolHandshakeComplete);
+        assert!(client.is_alive());
+        assert!(client.is_hello_complete());
+        let stored = client
+            .remote_hello()
+            .expect("remote_hello must be populated by the exchange");
+        assert_eq!(stored.device_name, "server-device");
+        assert_eq!(stored.client_version, "1.27.0");
+        // Hello 载荷不含设备 ID：握手完成后 device_id 初始为 None，
+        // 由上层（TLS/传输对端身份）经 set_device_id 注入，注入后访问器一致。
+        assert_eq!(client.device_id(), None);
+        let id = DeviceId::from_bytes_array([0x11; 32]);
+        client.set_device_id(id);
+        assert_eq!(client.device_id(), Some(id));
+        assert!(client.is_hello_complete());
+
+        let (server_state, server_hello_done, server_remote, server_device) =
+            server.await.unwrap();
+        assert_eq!(server_state, ConnectionState::ProtocolHandshakeComplete);
+        assert!(server_hello_done);
+        assert_eq!(server_remote.as_deref(), Some("client-device"));
+        assert_eq!(server_device, None);
+    }
+
+    /// K12：握手完成判定与状态机、`remote_hello` 保持一致——仅推进状态而
+    /// Hello 未落盘时判定为 false；Hello 落盘后为 true；断开进入终态后回到 false。
+    #[tokio::test]
+    async fn test_k12_is_hello_complete_consistent_with_remote_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        drop(listener);
+        let conn = BepRawConnection::from_stream_for_test(sock);
+
+        // 测试连接只“建链未握手”：Connected、无对端 Hello。
+        assert!(!conn.is_hello_complete());
+        assert!(conn.remote_hello().is_none());
+
+        // 防御性一致：状态机推进但 Hello 未落盘时，判定必须为 false。
+        conn.set_state(ConnectionState::ProtocolHandshakeComplete);
+        assert!(!conn.is_hello_complete());
+
+        // Hello 落盘后，判定与访问器一致（与 connect/accept 正常路径同源）。
+        *conn.remote_hello.write() = Some(Hello {
+            device_name: "peer".to_string(),
+            client_name: "syncthing-go".to_string(),
+            client_version: "1.27.0".to_string(),
+            num_connections: 1,
+            timestamp: 7,
+        });
+        assert!(conn.is_hello_complete());
+
+        // 断开：状态流转终态，握手完成判定回到 false。
+        conn.close().await.unwrap();
+        assert_eq!(conn.state(), ConnectionState::Disconnected);
+        assert!(!conn.is_alive());
+        assert!(!conn.is_hello_complete());
+    }
+
+    /// K12：reader 观察到对端断链后，连接状态必须同步为 Disconnected；
+    /// 后续发送在终态快速返回连接错误，不再等待半死流超时。
+    #[tokio::test]
+    async fn test_k12_reader_disconnect_updates_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 服务端接受后立即关闭 socket：客户端后续读取将得到断链错误。
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            drop(sock);
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let client = BepRawConnection::from_stream_for_test(sock);
+        assert!(client.is_alive());
+
+        // 发一次 Ping 启动共享 reader；对端已消失，等待 reader 退出并流转状态。
+        let _ = client.send_ping(Duration::from_secs(3)).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.is_alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !client.is_alive(),
+            "reader-detected disconnect must update ConnectionState"
+        );
+        assert_eq!(client.state(), ConnectionState::Disconnected);
+        assert!(!client.is_hello_complete());
+
+        // 状态终态：新的发送在进入帧等待路径前就返回连接错误（快速失败）。
+        let err = client
+            .send_ping(Duration::from_secs(3))
+            .await
+            .expect_err("send on disconnected connection must fail fast");
+        assert!(
+            matches!(err, SyncthingError::Connection { .. }),
+            "expected connection error, got {err:?}"
+        );
+        server.await.unwrap();
+    }
+
+    // ---- K17: 入站帧速率限制 ----
+
+    /// K17（未触发）：默认限速下正常量级入站流量全部放行、连接保持活跃。
+    #[tokio::test]
+    async fn test_k17_default_rate_limit_allows_normal_traffic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        drop(listener);
+        let conn = BepRawConnection::from_stream_for_test(sock);
+
+        let limit = conn.inbound_rate_limit();
+        assert!(
+            limit.max_frames >= 1000 && !limit.window.is_zero(),
+            "default rate limit should be lenient, got {limit:?}"
+        );
+
+        for i in 0..500usize {
+            let consumed = conn
+                .handle_inbound_frame(BEP_VERSION, MessageType::Index, &[i as u8])
+                .await
+                .expect("normal traffic must pass the default rate limit");
+            assert!(!consumed, "Index frames are left for the upper layer");
+        }
+        assert!(conn.is_alive());
+        assert!(!conn.is_hello_complete());
+    }
+
+    /// K17（触发）：超过窗口配额立即返回明确限速错误，连接置 Disconnected，
+    /// 后续入站与出站均被拒绝（继续处理被切断）。
+    #[tokio::test]
+    async fn test_k17_rate_limit_trips_and_rejects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        drop(listener);
+        let conn = BepRawConnection::from_stream_for_test(sock);
+
+        conn.set_inbound_rate_limit(InboundRateLimit {
+            max_frames: 3,
+            window: Duration::from_secs(60),
+        });
+        assert_eq!(conn.inbound_rate_limit().max_frames, 3);
+
+        for i in 0..3u8 {
+            conn.handle_inbound_frame(BEP_VERSION, MessageType::Index, &[i])
+                .await
+                .expect("within quota");
+        }
+        let err = conn
+            .handle_inbound_frame(BEP_VERSION, MessageType::Index, &[3])
+            .await
+            .expect_err("over-quota frames must be rejected");
+        assert!(
+            matches!(err, SyncthingError::Protocol { .. }),
+            "expected protocol error, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("rate limit"),
+            "error should be explicit, got: {err}"
+        );
+        assert_eq!(conn.state(), ConnectionState::Disconnected);
+        assert!(!conn.is_alive());
+
+        // 触发后拒绝继续处理：后续入站帧仍被拒（已断开），发送快速失败。
+        conn.handle_inbound_frame(BEP_VERSION, MessageType::Index, &[4])
+            .await
+            .expect_err("tripped limiter must keep rejecting inbound frames");
+        let err = conn
+            .send_request(pipelined_request("post-trip"), Duration::from_millis(500))
+            .await
+            .expect_err("send on disconnected connection must fail fast");
+        assert!(
+            matches!(err, SyncthingError::Connection { .. }),
+            "expected connection error, got {err:?}"
+        );
+    }
+
+    /// K17（窗口滑动）：窗口过期后配额恢复；未超限的跨窗口流量不误伤，
+    /// 单个窗口内超限仍触发。
+    #[tokio::test]
+    async fn test_k17_rate_limit_window_slides() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        drop(listener);
+        let conn = BepRawConnection::from_stream_for_test(sock);
+
+        conn.set_inbound_rate_limit(InboundRateLimit {
+            max_frames: 2,
+            window: Duration::from_millis(150),
+        });
+        conn.handle_inbound_frame(BEP_VERSION, MessageType::Index, &[0])
+            .await
+            .unwrap();
+        conn.handle_inbound_frame(BEP_VERSION, MessageType::Index, &[1])
+            .await
+            .unwrap();
+
+        // 窗口过期（>150ms）后新窗口配额恢复：再进两帧仍放行。
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        conn.handle_inbound_frame(BEP_VERSION, MessageType::Index, &[2])
+            .await
+            .expect("new window must restore quota");
+        conn.handle_inbound_frame(BEP_VERSION, MessageType::Index, &[3])
+            .await
+            .unwrap();
+        // 新窗口内的第三帧超限：照常触发。
+        conn.handle_inbound_frame(BEP_VERSION, MessageType::Index, &[4])
+            .await
+            .expect_err("per-window quota must apply to the new window too");
+        assert_eq!(conn.state(), ConnectionState::Disconnected);
+    }
+
+    /// K17：限速对 K7 共享 reader 自动读取路径同样生效——对端帧洪水自行
+    /// 触发：reader 停止、连接 Disconnected，reader_error 携带限速原因。
+    #[tokio::test]
+    async fn test_k17_rate_limit_trips_in_shared_reader() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 服务端：接受后直接回写 4 帧洪水（不读取客户端帧）。
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let conn = BepRawConnection::from_stream_for_test(sock);
+            for id in 1..=4i64 {
+                let body = encode_message(&Ping::new(id)).unwrap();
+                conn.write_frame(MessageType::Pong, &body).await.unwrap();
+            }
+            conn
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let client = BepRawConnection::from_stream_for_test(sock);
+        client.set_inbound_rate_limit(InboundRateLimit {
+            max_frames: 2,
+            window: Duration::from_secs(60),
+        });
+
+        // send_ping 启动 reader；第一帧 Pong（id=1）匹配完成本次请求。
+        let pong = client
+            .send_ping(Duration::from_secs(3))
+            .await
+            .expect("first pong must match its ping id");
+        assert_eq!(pong.id, 1);
+
+        // 第 3 帧超限：reader 自行触发，状态同步为 Disconnected。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.is_alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            client.state(),
+            ConnectionState::Disconnected,
+            "shared reader must trip the rate limit on frame flooding"
+        );
+        let reason = client.reader_error.read().clone().unwrap_or_default();
+        assert!(
+            reason.contains("rate limit"),
+            "reader must record the rate-limit reason, got: {reason}"
+        );
+
+        drop(server.await.unwrap());
     }
 }
