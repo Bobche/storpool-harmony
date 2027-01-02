@@ -181,4 +181,5 @@ git ls-tree -r --name-only origin/main -- rust/vendor/bep-protocol
 
 - `python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`
 - `python e2e/e2e.py --phase http` → FAIL（原因即第 2 节 `SELFTEST_CASES = 24`），exit=1
-- `python tools/contract_check.py` → `汇总: 15 PASS / 0 FAIL / 15 TOTAL`
+- `python tools/contract_check.py` → `汇总: 25 PASS / 0 FAIL / 25 TOTAL`
+  （B-3 合并入 main 后由 15 条扩到 25 条：新增 `POST /admin/namespace/add-file` 6 条、`/data/{nodeId}` 的 416/400/404 与三处 401 错误体结构校验）

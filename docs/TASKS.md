@@ -1,7 +1,8 @@
 # 任务台账（TASKS）
 
-- 生成：B-2（羲和），基线 `main` = `f934766`（2026-12-22）
-- 证据来源：`git log --oneline origin/main`（截至 `f934766` 共 46 个提交，含合并提交）+ `git show --name-only`
+- 生成：B-2（羲和），初始基线 `main` = `f934766`（2026-12-22）
+- 更新：B/C 六个分支合并入 main 后同步于 `main` = `94c0cb1`（2027-01-02，共 59 个提交，含合并提交）
+- 证据来源：`git log --oneline origin/main` + `git show --name-only` + `git merge-base --is-ancestor`
 - 规则：**只列 git 可证实的落地项**；任务号只在提交信息或受版本控制的文件里出现过才算有定义；缺号标「无定义（待裁决）」，**不臆造任务内容**。
 - 复现命令：
 
@@ -56,9 +57,22 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 
 > 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
 
-## 3. 提交一览（`origin/main`，46 条，按时间倒序）
+## 3. 提交一览（`origin/main`，59 条，按时间倒序）
 
 ```
+94c0cb1 2027-01-02 Merge branch 'docs/debt'
+806b808 2027-01-02 Merge branch 'docs/release-checklist'
+d1ecdfd 2027-01-02 Merge branch 'docs/architecture'
+878f981 2027-01-02 Merge branch 'feat/b3-contract-coverage'
+b8376f1 2027-01-02 Merge branch 'docs/task-ledger'
+ce06008 2027-01-02 Merge branch 'fix/build-hap-node-bootstrap'
+64b899e 2027-01-02 test(contract): B-3 契约用例扩到 25 条——补 add-file / Range 416 / 401 错误体
+03de9be 2027-01-02 docs(tasks): B-2 新增任务台账 docs/TASKS.md（只列 git 可证实项）
+1a1ee2d 2027-01-02 fix(build): B-1 修正 HAP 段 devecocli 参数并补 ensure_node()/ensure_devecocli()
+7c82189 2027-01-02 docs: 新增技术债务清单 DEBT.md（C-3，基线 f934766）
+56a1b85 2027-01-02 docs: 合并 release_check 规程与回归检查表（C-2，基线 f934766）
+b4bfadd 2027-01-02 docs: 按 main@f934766 校正 ARCHITECTURE.md 基线事实
+f12e147 2027-01-02 docs: 添加 ARCHITECTURE.md 架构文档
 f934766 2026-12-22 fix(download): keep 401 self-heal when chunks come from coordinator
 453a1dc 2026-12-22 feat(download): wire DownloadCoordinator into H4 chunk path (P2-3)
 cedb8a8 2026-12-22 chore: .security/ 入 .gitignore——CodeArts 本地安全扫描配置非项目内容（工作区卫生）
@@ -107,11 +121,15 @@ fd72cb2 2026-10-17 P0-1/P0-2 修复：增量同步 tombstone 删除语义+游标
 dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册心跳 + 元数据同步 + 后台保活 + mock 控制面 + 双 ABI .so）
 ```
 
-> 计数口径：`git rev-list --count origin/main` = 46（全部）；`--first-parent` = 21；`--no-merges` = 33。
+> 计数口径：`git rev-list --count origin/main` = 59（全部）；`--first-parent` = 27；`--no-merges` = 40。
+>
+> 本节前 13 条为 B/C 六个分支合并后新增的提交（2027-01-02），其后 46 条为初始基线 `f934766` 及更早的提交一览。
+> 合并提交（`Merge branch ...`）按 `--no-ff` 生成，用于保留各分支溯源；分支原始提交（`1a1ee2d`/`03de9be`/`64b899e`/`f12e147`/`b4bfadd`/`56a1b85`/`7c82189`）均可由
+> `git merge-base --is-ancestor <sha> origin/main` 验证已入 main。
 
 ## 4. 已知未闭环（非任务号，来自提交信息自述）
 
-- `build.sh --hap` 的 devecocli 调用参数与 1.3.0 不符 —— **B-1 已在分支 `fix/build-hap-node-bootstrap` 修复，待合并**。
-- `build.sh --doctor` 三机自诊断 —— 在未合并分支 `origin/feat/build-doctor`（`5dd2d65`）。
-- 契约负例（Range/sha 面向 mock 加压）—— 在未合并分支 `origin/feat/contract-protocol-cases`（`904d692`）。
+- `build.sh --hap` 的 devecocli 调用参数与 1.3.0 不符 —— **B-1 已修复并合并入 main**（分支 `fix/build-hap-node-bootstrap`，原始提交 `1a1ee2d`，合并提交 `ce06008`）。
+- `build.sh --doctor` 三机自诊断 —— 仍在未合并分支 `origin/feat/build-doctor`（`5dd2d65`），未入 main。
+- 契约负例（Range/sha 面向 mock 加压）—— B-3 已在 `tools/contract_check.py` 补入并合并入 main（原始提交 `64b899e`，合并提交 `878f981`）；原 round 6 分支 `origin/feat/contract-protocol-cases`（`904d692`）仍未入 main，是否合并待裁决。
 - P2-9 签名链路（AGC）—— 仓库内无实现，需账号材料。
