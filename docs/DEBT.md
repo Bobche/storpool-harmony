@@ -33,12 +33,13 @@
 
 | # | 文件:行号 | 当前值 | 应为 | 影响 |
 |---|-----------|--------|------|------|
-| 4 | `e2e/e2e.py:63` | `SELFTEST_CASES = 24` | `27` | http 阶段自检误报 FAIL（✅ 已修复，见下） |
+| 4 | `e2e/e2e.py:63` | `SELFTEST_CASES = 27` | `40` | **⚠ 再次过期**（A-11 把 selftest 扩到 40 条，`e2e/e2e.py` 未同步）：`passed == SELFTEST_CASES` 判定不成立，http 阶段自检误报 FAIL（见下） |
 
 - 使用点：`e2e/e2e.py:225` `ok = p.returncode == 0 and failed == 0 and passed == SELFTEST_CASES`，以及 `:226` 的汇报文案 `协议层自检（selftest.py {SELFTEST_CASES} 用例）`。
 - 实测（2027-01-02，Python 3.12.10）：`python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`；修复前 `python e2e/e2e.py --phase http` → `[❌ FAIL] 协议层自检（selftest.py 24 用例）— 结果：27 passed, 0 failed`，exit=1；修复后 → `2 passed / 0 failed`，exit=0。
 - 用例数核对：`mock-control-plane/selftest.py` 中 `check(` 调用共 27 处（多出的 3 条为 register 负例：缺 deviceName / 缺 platform / 空 deviceName）。
-- **✅ 已修复**：`e2e/e2e.py:63` 已改为 `SELFTEST_CASES = 27`（修复提交 `9bce11b`，`--no-ff` 合并提交 `9294483`，现 `origin/main` HEAD）；`--phase http` 退出码亦一并修正（详见第 8 节）。本项不再算未闭环。
+- **✅ 已修复**：`e2e/e2e.py:63` 已改为 `SELFTEST_CASES = 27`（修复提交 `9bce11b`，`--no-ff` 合并提交 `9294483`）；`--phase http` 退出码亦一并修正（详见第 8 节）。本项不再算未闭环。
+- **⚠ 2027-01-02 round 12 复核（本机 Python 3.12.10）**：A-11（`1a65fb3`，合并 `70373cb`）把 `mock-control-plane/selftest.py` 用例由 27 条扩到 40 条（`check(` 调用 40 处，新增 13 条：heartbeat 正例/负例、`/data` 401 错误体、全量不带 `deleted`、回退后旧游标增量、增量只返 `version>since`、墓碑绑定推进版本、`since` 非整数→400、`delete` 缺 id/非整数→400、`rollback` 缺 version/非整数→400、`/data` 404/400 错误体含 `serverTime`），但 `e2e/e2e.py:63` 的 `SELFTEST_CASES` 仍为 **27**，判定式 `passed == SELFTEST_CASES`（`e2e/e2e.py:225`）不成立。实测 `python e2e/e2e.py --phase http` → `1 passed / 1 failed`（`[❌ FAIL] 协议层自检（selftest.py 27 用例）— 结果：40 passed, 0 failed`），退出码 1。本项**再次成为未闭环项**，待 `e2e/e2e.py` 同步为 40（C-11 为文档同步任务，未改代码）。
 
 ---
 
@@ -120,9 +121,11 @@
 
 | # | 项 | 现状（f934766 静态核对） |
 |---|-----|--------------------------|
-| K19 | 单元测试 | 58 个 `#[test]`/`#[tokio::test]`：`messages/tests.rs` 12、`connection.rs` 8、`handshake.rs` 7 + K7/K10/K11 新增 19、K12/K17 新增 7、K16 新增 5（`cargo test -p bep-protocol` 58 passed，2027-01-02） |
-| K20 | 集成测试 | 缺失（`tests/` 目录不存在） |
+| K19 | 单元测试 | 58 个 `#[test]`/`#[tokio::test]`：`messages/tests.rs` 12、`connection.rs` 8、`handshake.rs` 7 + K7/K10/K11 新增 19、K12/K17 新增 7、K16 新增 5（`cargo test -p bep-protocol` 58 passed，2027-01-02；round 12 静态复核 `messages/tests.rs` 23 + `connection.rs` 18 + `handshake.rs` 17 = 58） |
+| K20 | 集成测试 | **✅ 已补齐**（见下注）：`rust/vendor/bep-protocol/tests/integration_loopback.rs`，9 条 loopback TCP 集成用例 |
 | K21 | Syncthing 兼容性测试 | 缺失（需真实对端） |
+
+> **K20 已补齐**（提交 `81f7c5a`，合并 `219e3dc`，round 12 入 main）：新增 `rust/vendor/bep-protocol/tests/integration_loopback.rs`（648 行，9 条 `#[tokio::test]`），用本机 loopback TCP 驱动真实握手与帧收发，覆盖 ① Hello 交换（`test_connect_exchanges_hello_over_loopback_tcp`）② Ping/Pong 双向（`test_accept_serves_bidirectional_ping_pong_over_loopback_tcp`）③ 旧 magic 拒绝（`test_connect_rejects_old_protocol_magic` / `test_connect_rejects_unexpected_magic`）④ 乱序流水线按 id 匹配（`test_pipelined_requests_match_by_id_out_of_order`）⑤ 流水线超时隔离（`test_pipeline_timeout_is_isolated_over_tcp`）⑥ ClusterConfig 帧缓冲交上层（`test_cluster_config_frame_is_buffered_for_upper_layer`）⑦ ClusterConfig 往返与校验负例（`test_cluster_config_roundtrip_and_validation_negatives`）⑧ K17 限速洪泛触发共享 reader（`test_inbound_rate_limit_flood_trips_shared_reader`）。合并后 `cargo test -p bep-protocol` = 58 单元 + 9 集成 = 67 passed，0 failed。真实 Syncthing 对端兼容性（K21）仍缺。
 
 ---
 
@@ -134,7 +137,7 @@
 |---|------|------|------|
 | 10 | `KNOWN_ISSUES.md:27-33` | 描述 `codec.rs` 模块状态（"Custom binary encoding…No compression support"，`:31`） | **仓库无 `src/codec.rs`**。该包实际文件：`src/{connection,handshake,lib}.rs`、`src/messages/{conversions,mod,tests}.rs` |
 | 11 | `KNOWN_ISSUES.md:57` vs `:111` | Missing Features 列 `[ ] LZ4 Compression`，TODO List 却标 `[x] Add LZ4 compression support — write side compression added in syncthing-net connection I/O (2026-06-02)` | 本仓 `rust/vendor/` 只有 `bep-protocol` 与 `syncthing-core`，**无 syncthing-net**；全仓 `lz4` 仅命中 `messages/mod.rs:86` 的枚举 `MessageCompression::Lz4 = 1` 与 `messages/mod.rs:319` 的 `Compression` 枚举定义，无任何压缩实现代码。结论：**该 `[x]` 在当前仓库不成立** |
-| 12 | `KNOWN_ISSUES.md:86` | `[x] [wire_compat.rs](tests/wire_compat.rs) — 10 protocol conformance tests` | **`tests/` 目录不存在**，`wire_compat.rs` 不在树中；实际 `#[test]` 为 12 个（见 K19） |
+| 12 | `KNOWN_ISSUES.md:86` | `[x] [wire_compat.rs](tests/wire_compat.rs) — 10 protocol conformance tests` | **round 12 更新**：`tests/` 目录已存在（新增 `tests/integration_loopback.rs`，B-11 `81f7c5a`/`219e3dc`），但 `wire_compat.rs` 仍不在树中；单元 `#[test]` 仍为 58 个（见 K19），另有 9 条集成用例（见 K20） |
 | 13 | `KNOWN_ISSUES.md:136` | `Last Updated: 2024` | 文件内条目日期为 2026-06-02 / 2026-06-03，时间戳过期 |
 
 ---
@@ -193,15 +196,21 @@ git grep -n '\.unwrap()' -- rust/storpool-napi/src/lib.rs
 # 核对 bep-protocol 单元测试数量（静态）
 git grep -c '#\[test\]' -- rust/vendor/bep-protocol
 
+# 核对 bep-protocol 集成测试数量（静态）
+git grep -c '#\[tokio::test\]' -- rust/vendor/bep-protocol/tests/integration_loopback.rs
+
 # 核对文档引用的文件是否存在
 git ls-tree -r --name-only origin/main -- rust/vendor/bep-protocol
 ```
 
 **实测记录（2027-01-02，本机 Python 3.12.10）**：
 
-- `python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`
-- `python e2e/e2e.py --phase http` → exit=0，`2 passed / 0 failed`（`9bce11b` 修正 `SELFTEST_CASES = 27` 及 `main()` 退出码口径后；修复前为 exit=1）
-- `python tools/contract_check.py` → `汇总: 27 PASS / 0 FAIL / 27 TOTAL`
+- round 12 后实测（A-11 `1a65fb3` / 合并 `70373cb` 已入 main）：`python mock-control-plane/selftest.py 8765` → `结果：40 passed, 0 failed`（用例数 27 → 40，新增 13 条参数校验/错误体/字段语义用例）
+- round 12 后实测：`python tools/contract_check.py` → `汇总: 34 PASS / 0 FAIL / 34 TOTAL`（用例数 27 → 34）
+- round 12 后实测：`python e2e/e2e.py --phase http` → exit=1，`1 passed / 1 failed`（`[❌ FAIL] 协议层自检（selftest.py 27 用例）— 结果：40 passed, 0 failed`）—— `e2e/e2e.py:63` 的 `SELFTEST_CASES` 仍为 27，未随 selftest 40 条同步（见第二节第 4 条）
+- 历史（round 11 口径）：`python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`
+- 历史（round 11 口径）：`python e2e/e2e.py --phase http` → exit=0，`2 passed / 0 failed`（`9bce11b` 修正 `SELFTEST_CASES = 27` 及 `main()` 退出码口径后；修复前为 exit=1）
+- 历史（round 11 口径）：`python tools/contract_check.py` → `汇总: 27 PASS / 0 FAIL / 27 TOTAL`
   （B-3 合并入 main 后由 15 条扩到 25 条：新增 `POST /admin/namespace/add-file` 6 条、`/data/{nodeId}` 的 416/400/404 与三处 401 错误体结构校验；
   随后又移植了未合并分支 `feat/contract-protocol-cases` 的 2 条断言：开放 Range `bytes=0-` 到文件尾、sha256/ETag 与 `/namespace` 元数据交叉核对 → 27 条）
 
