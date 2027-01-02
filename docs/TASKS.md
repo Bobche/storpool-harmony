@@ -3,6 +3,7 @@
 - 生成：B-2（羲和），初始基线 `main` = `f934766`（2026-12-22）
 - 更新：B/C 六个分支合并入 main 后同步于 `main` = `94c0cb1`（2027-01-02，共 59 个提交，含合并提交）
 - 更新：round 8 合入后同步于 `main` = `8a392b0`（2027-01-02，C-7：新增 A-4 `20b335e`/`dd02936`、B-7 `8a392b0`/`ab96400`）
+- 更新：round 9 合入后同步于 `main` = `d81140f`（2027-01-02，C-8：新增 A-8 `1fd066b`/`10fb864`/`b0cd7d2`、B-8 `8cdf19f`/`4b5f737`）
 - 证据来源：`git log --oneline origin/main` + `git show --name-only` + `git merge-base --is-ancestor`
 - 规则：**只列 git 可证实的落地项**；任务号只在提交信息或受版本控制的文件里出现过才算有定义；缺号标「无定义（待裁决）」，**不臆造任务内容**。
 - 复现命令：
@@ -44,6 +45,8 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 | A-3 | A-3 回归修复（SELFTEST_CASES 24→27 + --phase http 退出码） | `9bce11b`（合并 `9294483`） | `e2e/e2e.py` | 已入 main |
 | A-4 | bep-protocol K8 请求/响应匹配表（`PendingRegistry`：id→oneshot 等待者，完成/超时/断连清理）+ K9 Ping/Pong 保活（入站 Ping 自动回同 id Pong，`send_ping`/`keepalive`/`is_keepalive_expired`，默认 10s 超时/30s 间隔；新增 `Ping{id}` 载荷、`MessageType::Pong=8`、帧头 `encode_header`/`decode_header`） | `dd02936`（合并 `20b335e`） | `rust/vendor/bep-protocol/src/connection.rs`、`handshake.rs`、`messages/mod.rs`、`messages/tests.rs` | 已入 main（bep 单测 27 passed） |
 | B-7 | DEBT §六 #14 修复：`ensureRegistration` 有限次指数退避重试（最多 4 次含首次、base 800ms 翻倍、上限 8s）+ 销毁标记/并发注册守卫；`DeviceIdentity.load` 外层异常保护，`loadTokenFromAsset` 仅 not-found 返回空串、读取失败抛 Error，区分「读取失败」与「未注册」 | `ab96400`（合并 `8a392b0`） | `entry/src/main/ets/viewmodel/StorPoolViewModel.ets`、`entry/src/main/ets/model/DeviceIdentity.ets` | 已入 main |
+| A-8 | DEBT §六 #15/#16 修复：#15 `ControlPlaneClient` 的 `sessionCache` 在 fetch 连接类错误（TransportException/ConnectException/TimeoutException/ECONNRESET 等）或 5xx 时 close 并移除缓存条目，401/4xx 不触发；#16 `NamespaceStore` 4 处 `rs.close` 改 try/finally + sha256 迁移改为 `PRAGMA table_info` 探测列后再决定是否 ALTER（鸿蒙 relationalStore 将 duplicate column 包装成通用文案，不能按错误文案甄别） | `10fb864`/`b0cd7d2`（合并 `1fd066b`） | `entry/src/main/ets/net/ControlPlaneClient.ets`、`entry/src/main/ets/model/NamespaceStore.ets` | 已入 main |
+| B-8 | DEBT §三 #6/#7/#8 NAPI unwrap 边界加固：`export_fn` name、`set_str` key、`set_i64` key 三处 `CString::new().unwrap()` 改为 `cstr_or_throw`（`napi_throw_error` 错误路径，不 panic）；#5/#9 字面量回退保留 | `4b5f737`（合并 `8cdf19f`） | `rust/storpool-napi/src/lib.rs` | 已入 main |
 
 补充（无任务号，但属于同一批提交，供核对）：`8c02ad2`（NAPI sha256 0 字节 ArrayBuffer UB）、`c076a59`（ArkTS `throw err` → `throw new Error()`）、`b8fa9d1`（mock register 必填校验 `required=[deviceName, platform]`）、`a1e354e`（H4 边界用例入库，selftest 用例 19–24）、`6267162`（`SELFTEST_CASES` 18→24）、`2640863`（P0-1b 收敛补丁 + NamespaceStore sha256 列迁移）。
 
@@ -63,9 +66,16 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 
 > 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
 
-## 3. 提交一览（`origin/main`，68 条，按时间倒序；截至 `8a392b0`，本文档提交自身不列入，round 8 文档同步提交 `d7012cf`/`8aa21ad` 同理未列）
+## 3. 提交一览（`origin/main`，66 条，按时间倒序；截至 `d81140f`，本文档提交自身不列入，round 9 文档同步提交 `d81140f`/`6b29701` 同理未列）
 
 ```
+d81140f 2027-01-02 merge: docs/round9-sync——round 9 文档同步
+6b29701 2027-01-02 docs: round 9 文档同步（DEBT K8/K9、#14、TASKS A-4/B-7、KNOWN_ISSUES）
+8cdf19f 2027-01-02 merge: fix/napi-unwrap-boundary——B-8 NAPI unwrap 边界加固
+4b5f737 2027-01-02 fix(napi): cstr_or_throw 加固 export_fn/set_str/set_i64
+1fd066b 2027-01-02 merge: fix/arkts-session-rs-debt——A-8 DEBT #15/#16 修复
+b0cd7d2 2027-01-02 fix(store): NamespaceStore PRAGMA table_info 探测列 + rs.close try/finally
+10fb864 2027-01-02 fix(client): ControlPlaneClient sessionCache 失效重建
 8a392b0 2027-01-02 merge: fix/registration-backoff——B-7 DEBT #14 注册退避重试 + 身份读取失败保护
 ab96400 2027-01-02 fix(registration): 注册失败指数退避重试并区分身份读取失败
 20b335e 2027-01-02 merge: feat/bep-ping-pong-matching——A-4 K8 请求/响应匹配表 + K9 Ping/Pong 保活
@@ -136,9 +146,9 @@ fd72cb2 2026-10-17 P0-1/P0-2 修复：增量同步 tombstone 删除语义+游标
 dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册心跳 + 元数据同步 + 后台保活 + mock 控制面 + 双 ABI .so）
 ```
 
-> 计数口径：`git rev-list --count origin/main` = 59（全部）；`--first-parent` = 27；`--no-merges` = 40。
+> 计数口径：`git rev-list --count origin/main` = 66（全部）；`--first-parent` = 30；`--no-merges` = 44。
 >
-> 本节前 19 条为 round 7/8 新增的提交（2027-01-02；顶部 4 条为 round 8 的 A-4/B-7 业务链，其余 15 条为 B/C 六个分支合并后新增），其后 46 条为初始基线 `f934766` 及更早的提交一览。
+> 本节前 26 条为 round 7/8/9 新增的提交（2027-01-02；顶部 4 条为 round 8 的 A-4/B-7 业务链，随后 7 条为 round 9 的 A-8/B-8/文档同步，再后 15 条为 B/C 六个分支合并后新增），其后 46 条为初始基线 `f934766` 及更早的提交一览。
 > 合并提交（`Merge branch ...`）按 `--no-ff` 生成，用于保留各分支溯源；分支原始提交（`1a1ee2d`/`03de9be`/`64b899e`/`f12e147`/`b4bfadd`/`56a1b85`/`7c82189`）均可由
 > `git merge-base --is-ancestor <sha> origin/main` 验证已入 main。
 
