@@ -1,0 +1,184 @@
+# StorPool HarmonyOS — 技术债务清单（DEBT）
+
+> **基线**: main @ f934766
+> **扫描范围**: 全仓受跟踪文件（`*.ets` `*.ts` `*.py` `*.rs` `*.sh` `*.json5` `*.yaml` `*.toml` `*.md`）
+> **扫描正则**: `(TODO|FIXME|UNVERIFIED|HACK|XXX|WORKAROUND|TBD)`
+> **扫描方式**: `git grep` 基于 `origin/main` 树对象逐条核对，行号以 f934766 为准
+> **扫描日期**: 2027-01-02
+
+---
+
+## 一、代码级 TODO（3 条，均为误报以外的真实项）
+
+> 来源: `git grep -n -I -E 'TODO|FIXME|UNVERIFIED|HACK|XXX|WORKAROUND|TBD' origin/main -- ':!*.md'`
+
+| # | 文件:行号 | 类型 | 内容 | 风险 |
+|---|-----------|------|------|------|
+| 1 | `rust/vendor/bep-protocol/src/messages/conversions.rs:65` | TODO | `platform: None, // TODO: BEP protocol extension – platform data` | 低 — 当前不需要平台信息 |
+| 2 | `rust/vendor/bep-protocol/src/messages/conversions.rs:69` | TODO | `encrypted: Vec::new(), // TODO: BEP protocol extension – encrypted data` | 低 — 当前不做加密传输 |
+| 3 | `rust/vendor/bep-protocol/src/messages/conversions.rs:70` | TODO | `previous_blocks_hash: Vec::new(), // TODO: BEP protocol extension – previous blocks hash` | 低 — 影响增量同步效率 |
+
+**误报（2 条，非债务）**:
+
+| 文件:行号 | 匹配原因 |
+|-----------|----------|
+| `entry/src/main/ets/model/DeviceIdentity.ets:202` | 注释中的设备名模板 `"HarmonyOS-XXXX"`（含 `XXXX`） |
+| `rust/vendor/syncthing-core/src/device_id.rs:119` | 注释中的设备 ID 格式 `XXXXXXX-XXXXXXX-…` |
+
+> 说明：StorPool 自有 `.ets` / `.py` / `.sh` 代码中**没有** TODO/FIXME 注释；3 条真实 TODO 全部位于 vendor 入库的 bep-protocol 包（syncthing-rust v3.0.5），属上游 BEP 协议扩展待办，与 H0b–H4 验证链路无直接关联。
+
+---
+
+## 二、常量过期（1 条）
+
+| # | 文件:行号 | 当前值 | 应为 | 影响 |
+|---|-----------|--------|------|------|
+| 4 | `e2e/e2e.py:63` | `SELFTEST_CASES = 24` | `27` | http 阶段自检误报 FAIL |
+
+- 使用点：`e2e/e2e.py:225` `ok = p.returncode == 0 and failed == 0 and passed == SELFTEST_CASES`，以及 `:226` 的汇报文案 `协议层自检（selftest.py {SELFTEST_CASES} 用例）`。
+- 实测（2027-01-02，Python 3.12.10）：`python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`；`python e2e/e2e.py --phase http` → `[❌ FAIL] 协议层自检（selftest.py 24 用例）— 结果：27 passed, 0 failed`，exit=1。
+- 用例数核对：`mock-control-plane/selftest.py` 中 `check(` 调用共 27 处（多出的 3 条为 register 负例：缺 deviceName / 缺 platform / 空 deviceName）。
+- **修复**：`e2e/e2e.py:63` 改为 `SELFTEST_CASES = 27`。该文件属 A 领地（e2e 验收脚本），本清单只记录不代改。
+
+---
+
+## 三、Rust NAPI 边界 `.unwrap()`（5 处，其中 3 处真实边界）
+
+> 来源: `git grep -n '\.unwrap()' -- rust/storpool-napi/src/lib.rs`
+
+| # | 文件:行号 | 调用 | 性质 | 风险 |
+|---|-----------|------|------|------|
+| 5 | `rust/storpool-napi/src/lib.rs:138` | `CString::new(s).unwrap_or_else(\|_\| CString::new("<invalid utf8>").unwrap())` | 回退分支内对**字面量** `unwrap` | 极低 — 字面量不含 NUL，不可能 panic |
+| 6 | `rust/storpool-napi/src/lib.rs:191` | `CString::new(name).unwrap()`（`export_fn`） | 真实边界 | 低 — 调用点仅 `lib.rs:503-508` 的 6 个静态字面量函数名 |
+| 7 | `rust/storpool-napi/src/lib.rs:204` | `CString::new(key).unwrap()`（`set_str`） | 真实边界 | 低 — 调用点 `lib.rs:346-348`，均为字面量 key |
+| 8 | `rust/storpool-napi/src/lib.rs:211` | `CString::new(key).unwrap()`（`set_i64`） | 真实边界 | 低 — 调用点 `lib.rs:349-350, 490-492`，均为字面量 key |
+| 9 | `rust/storpool-napi/src/lib.rs:270` | `CString::new(msg).unwrap_or_else(\|_\| CString::new("error").unwrap())` | 回退分支内对**字面量** `unwrap` | 极低；回退文案 `"error"` 语义偏粗 |
+
+**说明**：panic 触发条件（字符串含内部 NUL）在当前调用点全部为编译期字面量，实际不可达；但作为 Native 边界，建议统一改为返回 NAPI Error / `napi_throw_error`，避免未来动态字符串入参时 `.so` 崩溃。
+
+---
+
+## 四、KNOWN_ISSUES 未完成项（`rust/vendor/bep-protocol/KNOWN_ISSUES.md`）
+
+> 该文件自述 `STATUS: UNVERIFIED - Agent-A Delivery`，全部条目不阻塞 H0b–H4 验证链路。
+
+### 4.1 协议实现状态（UNVERIFIED）
+
+| # | 风险项 | 判定文件 | 说明 |
+|---|--------|----------|------|
+| K1 | 未与真实 Syncthing 设备对接 | 全部 bep-protocol | 仅单元/roundtrip 测试 |
+| K2 | 协议合规性未验证 | `messages/mod.rs` | Wire format / XDR / 字段顺序未对 BEP spec |
+| K3 | TLS 证书处理宽松（accepts any cert，`dangerous()`） | `handshake.rs` | 与 BEP 设计一致，但需评审 |
+| K4 | 消息编解码未对 BEP 验证 | `messages/mod.rs` | 自定义编码近似 protobuf |
+| K5 | 错误处理可能不完整 | 全部模块 | KNOWN_ISSUES 原文列于 General Status |
+
+### 4.2 缺少的 BEP v1 必备能力（7 项，均 `[ ]`）
+
+| # | 功能 | 判定文件 |
+|---|------|----------|
+| K6 | LZ4 压缩（见第 5 节：文档自相矛盾，实际未实现） | 无 `codec.rs`（见 5.1） |
+| K7 | 消息流水线 Message Pipelining | `connection.rs` |
+| K8 | 请求/响应正确匹配 | `connection.rs` |
+| K9 | Ping/Pong 保活 | `connection.rs` |
+| K10 | ClusterConfig 完整交换 | `messages/mod.rs` |
+| K11 | 协议版本协商 | `messages/mod.rs` |
+| K12 | 连接状态管理基础（Hello 交换未整合） | `connection.rs` |
+
+### 4.3 性能优化（3 项，均 `[ ]`）
+
+| # | 项 | 判定 |
+|---|-----|------|
+| K13 | Zero-copy decoding | `[ ]` |
+| K14 | Buffered I/O | `[ ]` |
+| K15 | Connection pooling | `[ ]` |
+
+### 4.4 安全加固（3 项，均 `[ ]`）
+
+| # | 项 | 判定 |
+|---|-----|------|
+| K16 | 证书固定（certificate pinning） | `[ ]` |
+| K17 | 速率限制（DoS 面） | `[ ]` |
+| K18 | 消息大小上限 | `[ ]` |
+
+### 4.5 测试覆盖（3 项）
+
+| # | 项 | 现状（f934766 静态核对） |
+|---|-----|--------------------------|
+| K19 | 单元测试 | 12 个 `#[test]`：`messages/tests.rs` 9、`connection.rs` 2、`handshake.rs` 1（**未实跑**，仅按源码计数） |
+| K20 | 集成测试 | 缺失（`tests/` 目录不存在） |
+| K21 | Syncthing 兼容性测试 | 缺失（需真实对端） |
+
+---
+
+## 五、文档内部不一致（4 条）
+
+> 均为 `rust/vendor/bep-protocol/KNOWN_ISSUES.md` 与仓库实际文件树/源码的冲突，已按 f934766 逐条核对。
+
+| # | 位置 | 冲突 | 事实 |
+|---|------|------|------|
+| 10 | `KNOWN_ISSUES.md:27-33` | 描述 `codec.rs` 模块状态（"Custom binary encoding…No compression support"，`:31`） | **仓库无 `src/codec.rs`**。该包实际文件：`src/{connection,handshake,lib}.rs`、`src/messages/{conversions,mod,tests}.rs` |
+| 11 | `KNOWN_ISSUES.md:57` vs `:111` | Missing Features 列 `[ ] LZ4 Compression`，TODO List 却标 `[x] Add LZ4 compression support — write side compression added in syncthing-net connection I/O (2026-06-02)` | 本仓 `rust/vendor/` 只有 `bep-protocol` 与 `syncthing-core`，**无 syncthing-net**；全仓 `lz4` 仅命中 `messages/mod.rs:86` 的枚举 `MessageCompression::Lz4 = 1` 与 `messages/mod.rs:319` 的 `Compression` 枚举定义，无任何压缩实现代码。结论：**该 `[x]` 在当前仓库不成立** |
+| 12 | `KNOWN_ISSUES.md:86` | `[x] [wire_compat.rs](tests/wire_compat.rs) — 10 protocol conformance tests` | **`tests/` 目录不存在**，`wire_compat.rs` 不在树中；实际 `#[test]` 为 12 个（见 K19） |
+| 13 | `KNOWN_ISSUES.md:136` | `Last Updated: 2024` | 文件内条目日期为 2026-06-02 / 2026-06-03，时间戳过期 |
+
+---
+
+## 六、ArkTS 侧隐式技术债（静态审查发现，3 条）
+
+> `git grep` 正则扫描不到的项，按 `entry/src/main/ets/**` 逐个通道审查（f934766）。
+
+| # | 文件:行号 | 模式 | 风险 |
+|---|-----------|------|------|
+| 14 | `entry/src/main/ets/viewmodel/StorPoolViewModel.ets:51-84` | `ensureRegistration` 单次尝试，catch 后只写 `注册失败: …`，**无退避重试**；仅当后续心跳拿到 401 才经 `selfHeal` 再入（`:130-132`）。`DeviceIdentity.load()`（`DeviceIdentity.ets:41-49`）无外层 try/catch，`loadTokenFromAsset` 内部 catch 后一律返回 `''`（`:140-146`），首启 Asset 瞬时失败会被当作「未注册」走全新注册 | 首启瞬时 I/O 错误 → 多注册一个设备身份；注册网络失败需用户手动重进页面才恢复 |
+| 15 | `entry/src/main/ets/net/ControlPlaneClient.ets:250-270` | `sessionCache` 按 `baseUrl` 永久缓存，**无失效重建**；`:256` 创建后仅在 `close()`（`:286-290`）移除，而全仓 `.close()` 调用点仅 `NamespaceStore` 的 `rs.close()` 与本函数的 `session.close()`，**`close()` 无任何调用方** | 网络切换 / 服务端重启导致 session 进入坏态时，后续心跳持续失败且不自愈（401 路径依赖能拿到 HTTP 响应）。e2e heal401 全绿不代表此路径被覆盖 |
+| 16 | `entry/src/main/ets/model/NamespaceStore.ets:173-180, 190-197, 205-215` | 4 处 `rs.close()` 均**不在 try/finally 内**，`rowToNode`（`:218-`）或 `getColumnIndex` 抛错时 ResultSet 泄漏；同时 `:45-50` 的 `ALTER TABLE … ADD COLUMN` 用 `catch (_e)` 吞掉全部错误（仅注释假定 duplicate column） | 长时间多轮同步后游标/句柄泄漏；迁移失败被静默 |
+
+**旧版清单已作废的条目（勿再引用）**：
+
+- 旧 DEBT（小布 `bnd/debt`，基线 a1e354e）称 `SELFTEST_CASES = 18`，main 上现为 24，实际应为 27。
+- 旧 DEBT 称 `NamespaceStore`「upsert 无事务包裹」——现 `applyChanges`（`:86-123`）与 `resetAll`（`:129-162`）均已有 `beginTransaction/commit/rollBack`，**该条已不成立**。
+
+---
+
+## 七、统计汇总
+
+| 类别 | 数量 |
+|------|------|
+| 代码级 TODO（真实） | 3 |
+| 误报（XXXX 注释，不计入） | 2 |
+| 常量过期 | 1 |
+| Rust NAPI `.unwrap()` 边界点 | 5（真实边界 3 + 字面量回退 2） |
+| KNOWN_ISSUES 条目（4.1–4.5） | 21（协议状态 5 + BEP v1 必备 7 + 性能 3 + 安全 3 + 测试覆盖 3） |
+| KNOWN_ISSUES 文档不一致 | 4 |
+| ArkTS 隐式技术债 | 3 |
+| **登记项合计（不含 2 条误报）** | **37** |
+
+> 统计口径：一行为一项；「登记项合计」= 3 + 1 + 5 + 21 + 4 + 3 = 37。其中需要改代码的只有 4 项（1 常量 + 3 ArkTS），其余为 vendor 上游待办、边界加固建议与文档修正。
+
+---
+
+## 八、验证命令
+
+```bash
+# 重新扫描全仓 TODO/FIXME（排除 md 文档）
+git grep -n -I -E 'TODO|FIXME|UNVERIFIED|HACK|XXX|WORKAROUND|TBD' origin/main -- ':!*.md'
+
+# 核对 SELFTEST_CASES 与 selftest 实际用例数
+git grep -n 'SELFTEST_CASES' -- e2e/e2e.py
+git grep -c 'check(' -- mock-control-plane/selftest.py
+
+# 核对 Rust NAPI unwrap
+git grep -n '\.unwrap()' -- rust/storpool-napi/src/lib.rs
+
+# 核对 bep-protocol 单元测试数量（静态）
+git grep -c '#\[test\]' -- rust/vendor/bep-protocol
+
+# 核对文档引用的文件是否存在
+git ls-tree -r --name-only origin/main -- rust/vendor/bep-protocol
+```
+
+**实测记录（2027-01-02，本机 Python 3.12.10）**：
+
+- `python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`
+- `python e2e/e2e.py --phase http` → FAIL（原因即第 2 节 `SELFTEST_CASES = 24`），exit=1
+- `python tools/contract_check.py` → `汇总: 15 PASS / 0 FAIL / 15 TOTAL`
