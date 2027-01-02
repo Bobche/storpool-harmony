@@ -7,6 +7,7 @@
 - 更新：round 10 合入后同步于 `main` = `d58b036`（2027-01-02，C-9：新增 A-9 `7d01c63`/`83b5016`、B-9 `d58b036`/`5084b98`、C-8 `82c6624`/`308c569`）
 - 更新：round 11 合入后同步于 `main` = `ab64b32`（2027-01-02，C-10：新增 A-10 `8c5d51b`/`ec07ef2`、B-10 `b64726b`/`9c3d33c`、同步 C-9 `ab64b32`/`85f7536`）
 - 更新：round 12 合入后同步于 `main` = `8162354`（2027-01-02，C-11：新增 A-11 `1a65fb3`/`70373cb`、B-11 `81f7c5a`/`219e3dc`）
+- 更新：A-12 合入后同步于 `main` = `2260d25`（2027-01-02，C-12：新增 A-12 `343ffa3`/`2260d25`）
 - 证据来源：`git log --oneline origin/main` + `git show --name-only` + `git merge-base --is-ancestor`
 - 规则：**只列 git 可证实的落地项**；任务号只在提交信息或受版本控制的文件里出现过才算有定义；缺号标「无定义（待裁决）」，**不臆造任务内容**。
 - 复现命令：
@@ -56,6 +57,7 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 | B-10 | bep-protocol K12 连接状态管理整合（state 共享 reader，断链/限速置 `Disconnected`，`is_hello_complete` 与 `remote_hello` 一致，终态 `send_ping`/`send_request` 快速失败）+ K17 入站帧速率限制（`InboundRateLimit` 固定窗口，默认 2000 帧/s 可配置；超限返回 `Protocol` 错误/停 reader/清 pending/置 `Disconnected`） | `9c3d33c`（合并 `b64726b`） | `rust/vendor/bep-protocol/src/connection.rs` | 已入 main（7 个测试，合并后 cargo test 58 passed） |
 | A-11 | mock/openapi 契约对齐：`since`/`id`/`version` 等 openapi 声明为 integer 的参数缺失或非整数（bool/float/字符串）→ 400 + ErrorResponse（不再隐式 `id=0`→404、不再隐式回退 v0、服务不崩连接）；`/data` 404/400 错误体补 `serverTime`；`docs/openapi.yaml` 补 `security: []`、`required: [version]` 等定义 | `1a65fb3`（合并 `70373cb`） | `mock-control-plane/server.py`、`mock-control-plane/selftest.py`、`tools/contract_check.py`、`docs/openapi.yaml` | 已入 main（selftest 40 passed / contract 34 PASS） |
 | B-11 | bep-protocol K20 集成测试：loopback TCP 端到端 9 条集成用例（Hello 交换、Ping/Pong、乱序流水线匹配、流水线超时隔离、ClusterConfig 帧缓冲与校验负例、K17 限速触发） | `81f7c5a`（合并 `219e3dc`） | `rust/vendor/bep-protocol/tests/integration_loopback.rs` | 已入 main（bep 58 单元 + 9 集成 = 67 passed） |
+| A-12 | e2e `SELFTEST_CASES` 27→40：同步 selftest 40 条基准（并同步 4 处文案/注释：模块说明 `e2e/e2e.py:6`、基准注释 `:62`、常量 `:63`、阶段 http 注释 `:205`） | `343ffa3`（合并 `2260d25`） | `e2e/e2e.py` | 已入 main（http 2 passed / 0 failed、exit=0；contract 34 PASS / 0 FAIL） |
 
 补充（无任务号，但属于同一批提交，供核对）：`8c02ad2`（NAPI sha256 0 字节 ArrayBuffer UB）、`c076a59`（ArkTS `throw err` → `throw new Error()`）、`b8fa9d1`（mock register 必填校验 `required=[deviceName, platform]`）、`a1e354e`（H4 边界用例入库，selftest 用例 19–24）、`6267162`（`SELFTEST_CASES` 18→24）、`2640863`（P0-1b 收敛补丁 + NamespaceStore sha256 列迁移）。
 
@@ -75,9 +77,11 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 
 > 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
 
-## 3. 提交一览（`origin/main`，按时间倒序；截至 `8162354`，本文档提交自身不列入）
+## 3. 提交一览（`origin/main`，按时间倒序；截至 `2260d25`，本文档提交自身不列入）
 
 ```
+2260d25 2027-01-02 merge: fix/e2e-selftest-40——A-12 SELFTEST_CASES 27→40 同步（http 2P/0F、contract 34 PASS）
+343ffa3 2027-01-02 fix(e2e): SELFTEST_CASES 27→40 同步 A-11 后 selftest 用例扩容
 8162354 2027-01-02 merge: docs/round12-sync——C-10 文档同步 round 11
 a3625ab 2027-01-02 docs(round12): 同步 round 11 已合入事实（C-10：KNOWN_ISSUES K12/K16/K17、DEBT、TASKS）
 219e3dc 2027-01-02 merge: test/bep-integration——B-11 K20 集成测试（9 条 loopback 集成用例）
@@ -173,10 +177,10 @@ fd72cb2 2026-10-17 P0-1/P0-2 修复：增量同步 tombstone 删除语义+游标
 dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册心跳 + 元数据同步 + 后台保活 + mock 控制面 + 双 ABI .so）
 ```
 
-> 计数口径（`main` @ `8162354`，阿拾实测）：`git rev-list --count` = 97（全部提交，含合并）；`--first-parent` = 48；`--no-merges` = 62（round 12 新增 3 个 merge + 3 个分支原始提交）。
+> 计数口径（`main` @ `2260d25`，阿拾实测）：`git rev-list --count` = 101（全部提交，含合并）；`--first-parent` = 50；`--no-merges` = 64（A-12 新增 1 个 merge + 1 个分支原始提交：2260d25/343ffa3）。
 >
-> 本节顶部 6 条为 round 12 新增的提交（2027-01-02；8162354/a3625ab/219e3dc/81f7c5a/70373cb/1a65fb3），其后 6 条为 round 11 的提交（ab64b32/85f7536/b64726b/9c3d33c/8c5d51b/ec07ef2），再随后 6 条为 round 10 的 A-9/B-9/C-8 业务链
-> （round 12 各行 subject 依据任务指令中的提交描述整理，日期按 round 11 之后的同日 2027-01-02 填写；精确原文以 `git log` 为准）
+> 本节顶部 2 条为 A-12 合入的提交（2027-01-02；2260d25/343ffa3），其后 6 条为 round 12 新增的提交（8162354/a3625ab/219e3dc/81f7c5a/70373cb/1a65fb3），再随后 6 条为 round 11 的提交（ab64b32/85f7536/b64726b/9c3d33c/8c5d51b/ec07ef2），再随后 6 条为 round 10 的 A-9/B-9/C-8 业务链
+> （A-12 / round 12 各行 subject 依据任务指令中的提交描述整理，日期按 round 11 之后的同日 2027-01-02 填写；精确原文以 `git log` 为准）
 > 合并提交（`Merge branch ...`）按 `--no-ff` 生成，用于保留各分支溯源；分支原始提交（`1a1ee2d`/`03de9be`/`64b899e`/`f12e147`/`b4bfadd`/`56a1b85`/`7c82189`）均可由
 > `git merge-base --is-ancestor <sha> origin/main` 验证已入 main。
 

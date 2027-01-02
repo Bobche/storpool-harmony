@@ -33,13 +33,14 @@
 
 | # | 文件:行号 | 当前值 | 应为 | 影响 |
 |---|-----------|--------|------|------|
-| 4 | `e2e/e2e.py:63` | `SELFTEST_CASES = 27` | `40` | **⚠ 再次过期**（A-11 把 selftest 扩到 40 条，`e2e/e2e.py` 未同步）：`passed == SELFTEST_CASES` 判定不成立，http 阶段自检误报 FAIL（见下） |
+| 4 | `e2e/e2e.py:63` | `SELFTEST_CASES = 40` | `40` | **✅ 已修复**（A-12 `343ffa3` / 合并 `2260d25`）：当前值 40，与 selftest 40 条一致，`passed == SELFTEST_CASES` 判定成立，http 阶段自检不再误报 FAIL（见下） |
 
 - 使用点：`e2e/e2e.py:225` `ok = p.returncode == 0 and failed == 0 and passed == SELFTEST_CASES`，以及 `:226` 的汇报文案 `协议层自检（selftest.py {SELFTEST_CASES} 用例）`。
-- 实测（2027-01-02，Python 3.12.10）：`python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`；修复前 `python e2e/e2e.py --phase http` → `[❌ FAIL] 协议层自检（selftest.py 24 用例）— 结果：27 passed, 0 failed`，exit=1；修复后 → `2 passed / 0 failed`，exit=0。
-- 用例数核对：`mock-control-plane/selftest.py` 中 `check(` 调用共 27 处（多出的 3 条为 register 负例：缺 deviceName / 缺 platform / 空 deviceName）。
-- **✅ 已修复**：`e2e/e2e.py:63` 已改为 `SELFTEST_CASES = 27`（修复提交 `9bce11b`，`--no-ff` 合并提交 `9294483`）；`--phase http` 退出码亦一并修正（详见第 8 节）。本项不再算未闭环。
-- **⚠ 2027-01-02 round 12 复核（本机 Python 3.12.10）**：A-11（`1a65fb3`，合并 `70373cb`）把 `mock-control-plane/selftest.py` 用例由 27 条扩到 40 条（`check(` 调用 40 处，新增 13 条：heartbeat 正例/负例、`/data` 401 错误体、全量不带 `deleted`、回退后旧游标增量、增量只返 `version>since`、墓碑绑定推进版本、`since` 非整数→400、`delete` 缺 id/非整数→400、`rollback` 缺 version/非整数→400、`/data` 404/400 错误体含 `serverTime`），但 `e2e/e2e.py:63` 的 `SELFTEST_CASES` 仍为 **27**，判定式 `passed == SELFTEST_CASES`（`e2e/e2e.py:225`）不成立。实测 `python e2e/e2e.py --phase http` → `1 passed / 1 failed`（`[❌ FAIL] 协议层自检（selftest.py 27 用例）— 结果：40 passed, 0 failed`），退出码 1。本项**再次成为未闭环项**，待 `e2e/e2e.py` 同步为 40（C-11 为文档同步任务，未改代码）。
+- 实测（2027-01-02，Python 3.12.10）：`python mock-control-plane/selftest.py 8765` → `结果：40 passed, 0 failed`；A-12 修复后 `python e2e/e2e.py --phase http` → `2 passed / 0 failed`，exit=0（`[✅ PASS] 协议层自检（selftest.py 40 用例）`）；`python tools/contract_check.py` → `汇总: 34 PASS / 0 FAIL / 34 TOTAL`。
+- 用例数核对：`mock-control-plane/selftest.py` 中 `check(` 调用共 40 处（其中 1–27 为 A-11 之前的既有用例，含 register 负例 3 条：缺 deviceName / 缺 platform / 空 deviceName；28–40 为 A-11 新增）。
+- **✅ 已修复（历史：round 11）**：`e2e/e2e.py:63` 曾改为 `SELFTEST_CASES = 27`（修复提交 `9bce11b`，`--no-ff` 合并提交 `9294483`）；`--phase http` 退出码亦一并修正（详见第 8 节）。
+- **✅ 已修复（2027-01-02，A-12 `343ffa3` / 合并 `2260d25`）**：`e2e/e2e.py:63` 的 `SELFTEST_CASES` 已由 27 同步为 **40**（并同步 4 处文案/注释：模块说明 `e2e/e2e.py:6`、基准注释 `:62`、常量 `:63`、阶段 http 注释 `:205`），判定式 `passed == SELFTEST_CASES`（`e2e/e2e.py:225`）成立。验收：`python e2e/e2e.py --phase http` → `2 passed / 0 failed`、退出码 0；`python tools/contract_check.py` → `汇总: 34 PASS / 0 FAIL / 34 TOTAL`。本项**已闭环，不再算未闭环项**。
+- 历史（round 12 复核，A-12 修复前）：A-11（`1a65fb3`，合并 `70373cb`）把 `mock-control-plane/selftest.py` 用例由 27 条扩到 40 条（`check(` 调用 40 处，新增 13 条：heartbeat 正例/负例、`/data` 401 错误体、全量不带 `deleted`、回退后旧游标增量、增量只返 `version>since`、墓碑绑定推进版本、`since` 非整数→400、`delete` 缺 id/非整数→400、`rollback` 缺 version/非整数→400、`/data` 404/400 错误体含 `serverTime`），当时 `SELFTEST_CASES` 仍为 27，判定式不成立，实测 `python e2e/e2e.py --phase http` → `1 passed / 1 failed`（`[❌ FAIL] 协议层自检（selftest.py 27 用例）— 结果：40 passed, 0 failed`），退出码 1（C-11 为文档同步任务，未改代码）。
 
 ---
 
@@ -158,7 +159,7 @@
 
 **旧版清单已作废的条目（勿再引用）**：
 
-- 旧 DEBT（小布 `bnd/debt`，基线 a1e354e）称 `SELFTEST_CASES = 18`，main 上现为 24，实际应为 27。
+- 旧 DEBT（小布 `bnd/debt`，基线 a1e354e）称 `SELFTEST_CASES = 18`；main 上其后经 `6267162`（18→24）、`9bce11b`（24→27）、A-12 `343ffa3`（27→40）逐步对齐 selftest（**历史记录，勿再引用**）。
 - 旧 DEBT 称 `NamespaceStore`「upsert 无事务包裹」——现 `applyChanges`（`:86-123`）与 `resetAll`（`:129-162`）均已有 `beginTransaction/commit/rollBack`，**该条已不成立**。
 
 ---
@@ -176,7 +177,7 @@
 | ArkTS 隐式技术债 | 3（#14 已于 `ab96400` 修复，#15/#16 已于 `10fb864`/`b0cd7d2` 修复，合并 `1fd066b`，全部闭环） |
 | **登记项合计（不含 2 条误报）** | **37** |
 
-> 统计口径：一行为一项；「登记项合计」= 3 + 1 + 5 + 21 + 4 + 3 = 37（登记口径，修复后条目仍保留供审计）。其中需要改代码的项：**全部 3 条 ArkTS 隐式技术债（#14/#15/#16）均已修复并合入 main**；#14 于 `ab96400` 修复（合并 `8a392b0`），#15/#16 于 `10fb864`/`b0cd7d2` 修复（合并 `1fd066b`）；NAPI unwrap 3 处真实边界（#6/#7/#8）已于 `4b5f737` 加固（合并 `8cdf19f`），改为 `cstr_or_throw` + `napi_throw_error` 错误路径，不 panic；原「常量过期」1 项已于 `9bce11b` 修复（合并 `9294483`），不再计入待改；需要改代码项降为 0（其余为 vendor 上游待办、边界加固建议与文档修正）。
+> 统计口径：一行为一项；「登记项合计」= 3 + 1 + 5 + 21 + 4 + 3 = 37（登记口径，修复后条目仍保留供审计）。其中需要改代码的项：**全部 3 条 ArkTS 隐式技术债（#14/#15/#16）均已修复并合入 main**；#14 于 `ab96400` 修复（合并 `8a392b0`），#15/#16 于 `10fb864`/`b0cd7d2` 修复（合并 `1fd066b`）；NAPI unwrap 3 处真实边界（#6/#7/#8）已于 `4b5f737` 加固（合并 `8cdf19f`），改为 `cstr_or_throw` + `napi_throw_error` 错误路径，不 panic；原「常量过期」1 项已于 `9bce11b` 修复（合并 `9294483`，24→27），并由 A-12 `343ffa3`（合并 `2260d25`）同步为 40（与 selftest 40 条一致），不再计入待改；需要改代码项降为 0（其余为 vendor 上游待办、边界加固建议与文档修正）。
 
 ---
 
@@ -207,7 +208,8 @@ git ls-tree -r --name-only origin/main -- rust/vendor/bep-protocol
 
 - round 12 后实测（A-11 `1a65fb3` / 合并 `70373cb` 已入 main）：`python mock-control-plane/selftest.py 8765` → `结果：40 passed, 0 failed`（用例数 27 → 40，新增 13 条参数校验/错误体/字段语义用例）
 - round 12 后实测：`python tools/contract_check.py` → `汇总: 34 PASS / 0 FAIL / 34 TOTAL`（用例数 27 → 34）
-- round 12 后实测：`python e2e/e2e.py --phase http` → exit=1，`1 passed / 1 failed`（`[❌ FAIL] 协议层自检（selftest.py 27 用例）— 结果：40 passed, 0 failed`）—— `e2e/e2e.py:63` 的 `SELFTEST_CASES` 仍为 27，未随 selftest 40 条同步（见第二节第 4 条）
+- A-12 修复后实测（2027-01-02，修复提交 `343ffa3` / 合并 `2260d25`）：`python e2e/e2e.py --phase http` → `2 passed / 0 failed`，退出码 0（`[✅ PASS] 协议层自检（selftest.py 40 用例）— 结果：40 passed, 0 failed`）—— `e2e/e2e.py:63` 的 `SELFTEST_CASES` 已随 selftest 40 条同步为 40（见第二节第 4 条）
+- 历史（round 12 口径，A-12 修复前）：`python e2e/e2e.py --phase http` → exit=1，`1 passed / 1 failed`（`[❌ FAIL] 协议层自检（selftest.py 27 用例）— 结果：40 passed, 0 failed`）
 - 历史（round 11 口径）：`python mock-control-plane/selftest.py 18877` → `结果：27 passed, 0 failed`
 - 历史（round 11 口径）：`python e2e/e2e.py --phase http` → exit=0，`2 passed / 0 failed`（`9bce11b` 修正 `SELFTEST_CASES = 27` 及 `main()` 退出码口径后；修复前为 exit=1）
 - 历史（round 11 口径）：`python tools/contract_check.py` → `汇总: 27 PASS / 0 FAIL / 27 TOTAL`
