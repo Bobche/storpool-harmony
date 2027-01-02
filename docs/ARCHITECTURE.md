@@ -142,7 +142,7 @@
 
 | 文件 | 行数 | 职责 |
 |------|------|------|
-| `e2e/e2e.py` | 514 | 完整 e2e 流程编排：阶段 http（mock server + selftest，`SELFTEST_CASES = 24`）→ 阶段 device（安装 HAP + 六步验证 H0b-H4）→ 阶段 heal401（401 自愈设备层），支持 `--phase http|device|heal401|all` |
+| `e2e/e2e.py` | 514 | 完整 e2e 流程编排：阶段 http（mock server + selftest，`SELFTEST_CASES = 27`）→ 阶段 device（安装 HAP + 六步验证 H0b-H4）→ 阶段 heal401（401 自愈设备层），支持 `--phase http|device|heal401|all` |
 | `e2e/hapctl.py` | 529 | HAP 安装/uitest 设备控制（子命令 + Python API） |
 | `e2e/heal401.py` | 209 | P0-2 401 自愈设备层用例：注册→心跳→服务端 token 失效→401→自愈→重注册 |
 | `e2e/soak.py` | 533 | P1-13 长稳 soak：阶段 A 心跳 soak、阶段 B 401 自愈循环压力、阶段 C 静置观察；判定门参数化（`--gates`） |
@@ -272,12 +272,12 @@ rust/storpool-napi/src/lib.rs (496 行, 6 个 extern "C" NAPI 函数)
 
 ```
 python e2e/e2e.py --phase all
-├── 阶段 http：启动 mock server → selftest（SELFTEST_CASES = 24 断言口径，脚本实际 27 用例）
+├── 阶段 http：启动 mock server → selftest（SELFTEST_CASES = 27 断言口径，脚本 27 用例一致）
 ├── 阶段 device：安装 HAP → 启动应用 → 六步验证 H0b-H4
 └── 阶段 heal401：注册→心跳→401→自愈→重注册
 ```
 
-> `e2e/e2e.py` 的 `SELFTEST_CASES` 常量按 24 计（脚本末尾另有 3 条 register 校验负例），实际输出以 `selftest.py` 的 `结果：27 passed, 0 failed` 为准。
+> `e2e/e2e.py` 的 `SELFTEST_CASES` 常量按 27 计（含脚本末尾 3 条 register 校验负例），与 `selftest.py` 的 `结果：27 passed, 0 failed` 一致（`9bce11b` 修正）。
 
 ---
 

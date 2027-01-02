@@ -163,7 +163,8 @@ python mock-control-plane/selftest.py 8765
 | # | 检查项 | 预期结果 | 备注 |
 |---|--------|----------|------|
 | E1 | server 启动（http 阶段） | `[✅ PASS] server 启动（http 阶段）` | [E] |
-| E2 | 协议层自检 | `[✅ PASS] 协议层自检（selftest.py {SELFTEST_CASES} 用例）` | ⚠️ 当前 main 实测 FAIL：`SELFTEST_CASES = 24` 而 selftest 已 27 用例，详见第 8 节 |
+| E2 | 协议层自检 | `[✅ PASS] 协议层自检（selftest.py 27 用例）` | ✅ 已修复（9bce11b）：`SELFTEST_CASES = 27`，`--phase http` 退出码随 http_ok 判定，实测 exit=0 |
+| E2b | `--phase http` 退出码修复验证（9bce11b） | `python e2e/e2e.py --phase http` → `2 passed / 0 failed`，退出码 0 | 修复提交 `9bce11b`（合并 `9294483`）；原因：`main()` 曾对 http 模式误置 `device_ok=False`，现仅在 http_ok 为假时置 False |
 
 ### 7.2 阶段 device — 构建/安装/启动
 
@@ -318,10 +319,9 @@ cargo test -p bep-protocol                          # K13
 | selftest 实际 `check()` 调用 27 次 | `mock-control-plane/selftest.py` |
 | heal401 `--run-slow` 开关 | `e2e/e2e.py:507` / `e2e/heal401.py:197` |
 
-> **⚠️ 已知不一致（2026-01-02 实测复现）**：`python e2e/e2e.py --phase http` 在 main 上 FAIL：
-> `[❌ FAIL] 协议层自检（selftest.py 24 用例）— 结果：27 passed, 0 failed`。
-> 原因：`SELFTEST_CASES` 仍为 24，而 selftest 已扩到 27 用例（多 3 条 register 负例）。
-> 修复方式：把 `e2e/e2e.py:63` 改为 `SELFTEST_CASES = 27`（属于 A 领地，待 A-3 回归时处理）。
+> **✅ 已修复（2027-01-02，9bce11b）**：`SELFTEST_CASES` 已改为 27，且 `main()` 修正 `--phase http` 退出码口径（仅在 `http_ok` 为假时置 `device_ok=False`）。
+> `python e2e/e2e.py --phase http` 现为 `2 passed / 0 failed`、退出码 0；合并提交 `9294483`，现 `origin/main` HEAD。
+> 修复前（历史）：`[❌ FAIL] 协议层自检（selftest.py 24 用例）— 结果：27 passed, 0 failed`，exit=1。
 
 ## 附录 B：分支/能力对照
 
@@ -340,5 +340,5 @@ cargo test -p bep-protocol                          # K13
 > **2027-01-02 当前状态更新**（上表为 f934766 基线快照，保留不动）：
 > - `build.sh --doctor`：✅ 已移植入 main（自 `feat/build-doctor` 5dd2d65 的 `doctor()`，未合并其分支）
 > - `tools/contract_check.py`：✅ 27 PASS / 0 FAIL
-> - `SELFTEST_CASES`：仍为 24（未修，见 `docs/DEBT.md` 第 2 节）
+> - `SELFTEST_CASES`：✅ 已修（`9bce11b` → 27，合并 `9294483`）；`--phase http` 现 exit=0
 > - `feat/contract-protocol-cases`：未合并，已移植其 2 条断言（开放 Range、sha256/ETag 交叉核对）
