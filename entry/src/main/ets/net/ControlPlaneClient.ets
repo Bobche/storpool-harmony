@@ -34,6 +34,11 @@ import { util } from '@kit.ArkTS';
  *     verifyContentSha / classifyDownloadFailure），可独立说明与单测
  *   - 失败行为统一上抛 DownloadError（kind 分类），不静默重试——由调用方
  *     按 kind 决定处置（元数据刷新 / UI 提示 / 标记损坏）
+ *
+ * Session 失效重建（DEBT #15）：
+ *   - 连接类错误（fetch 抛出：超时/网络错误/连接失败）或服务端 5xx 响应时，
+ *     close 并移除该 baseUrl 的缓存 Session（复用 close()），下次请求惰性重建
+ *   - 4xx（含 401 自愈路径）不触发失效——自愈依赖拿到 HTTP 响应，语义不受影响
  */
 export interface RegisterResponse {
   deviceId: string;
@@ -278,16 +283,22 @@ export class ControlPlaneClient {
   }
 
   /**
-   * 关闭并移除当前 baseUrl 对应的 Session
+   * 关闭并移除当前 baseUrl 对应的 Session（DEBT #15：缓存失效入口）
    *
    * 从缓存移除并关闭该 key 的 Session，后续请求将惰性创建新 Session。
-   * 保留方法名供测试/退出场景；现有调用点无 close()，兼容无碍。
+   * 实际调用方：fetch 连接类错误与 5xx 响应触发的失效路径
+   *（见 postJson / getJson / downloadRange）；亦保留供测试/退出场景显式调用。
    */
   close(): void {
     const session: rcp.Session | undefined = sessionCache.get(this.baseUrl);
     if (session !== undefined) {
-      session.close();
+      // 先移出缓存：即使 close 抛错也保证坏 Session 不再被复用，下次请求必重建
       sessionCache.delete(this.baseUrl);
+      try {
+        session.close();
+      } catch (_e) {
+        // close 失败不应掩盖触发失效的原始错误；Session 已从缓存移除，下次请求重建
+      }
     }
   }
 
@@ -308,7 +319,18 @@ export class ControlPlaneClient {
     const bodyStr: string = JSON.stringify(body);
     const request: rcp.Request = new rcp.Request(path, 'POST', headers, bodyStr);
     const session: rcp.Session = getOrCreateSession(this.baseUrl);
-    const resp: rcp.Response = await session.fetch(request);
+    let resp: rcp.Response;
+    try {
+      resp = await session.fetch(request);
+    } catch (e) {
+      // DEBT #15：连接类错误（超时/网络错误）无 HTTP 响应，Session 可能已坏 → 失效重建
+      this.close();
+      throw e as Error;
+    }
+    if (resp.statusCode >= 500) {
+      // DEBT #15：服务端 5xx → 失效缓存 Session；401/4xx 不触发，自愈路径语义不变
+      this.close();
+    }
     if (resp.statusCode !== 200) {
       throw new HttpError(resp.statusCode, path);
     }
@@ -327,7 +349,18 @@ export class ControlPlaneClient {
     const headers: rcp.RequestHeaders = { 'authorization': `Bearer ${token}` };
     const request: rcp.Request = new rcp.Request(path, 'GET', headers);
     const session: rcp.Session = getOrCreateSession(this.baseUrl);
-    const resp: rcp.Response = await session.fetch(request);
+    let resp: rcp.Response;
+    try {
+      resp = await session.fetch(request);
+    } catch (e) {
+      // DEBT #15：连接类错误（超时/网络错误）无 HTTP 响应，Session 可能已坏 → 失效重建
+      this.close();
+      throw e as Error;
+    }
+    if (resp.statusCode >= 500) {
+      // DEBT #15：服务端 5xx → 失效缓存 Session；401/4xx 不触发，自愈路径语义不变
+      this.close();
+    }
     if (resp.statusCode !== 200) {
       throw new HttpError(resp.statusCode, path);
     }
@@ -402,7 +435,18 @@ export class ControlPlaneClient {
     headers['range'] = rangeValue;
     const request: rcp.Request = new rcp.Request(`/data/${node.id}`, 'GET', headers);
     const session: rcp.Session = getOrCreateSession(this.baseUrl);
-    const resp: rcp.Response = await session.fetch(request);
+    let resp: rcp.Response;
+    try {
+      resp = await session.fetch(request);
+    } catch (e) {
+      // DEBT #15：连接类错误（超时/网络错误）无 HTTP 响应，Session 可能已坏 → 失效重建
+      this.close();
+      throw e as Error;
+    }
+    if (resp.statusCode >= 500) {
+      // DEBT #15：服务端 5xx → 失效缓存 Session；4xx（含 401 classifyDownloadFailure 分类）不触发
+      this.close();
+    }
 
     const headerSha: string = getResponseHeader(resp.headers, 'x-content-sha256');
     const contentRangeValue: string = getResponseHeader(resp.headers, 'content-range');

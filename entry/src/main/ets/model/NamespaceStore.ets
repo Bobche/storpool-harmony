@@ -41,12 +41,17 @@ export class NamespaceStore {
       version INTEGER NOT NULL DEFAULT 0,
       sha256 TEXT NOT NULL DEFAULT ''
     )`);
-    // 既有库迁移（H4 后补 sha256 列）：列已存在时 ALTER 报错，忽略即可
+    // 既有库迁移（H4 后补 sha256 列）：仅忽略 duplicate column（列已存在）这一种
+    // 预期错误；其余错误（存储损坏/磁盘不足等）上抛，不得静默吞掉（DEBT #16）
     try {
       await this.store.executeSql(
         `ALTER TABLE ${TABLE} ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''`);
-    } catch (_e) {
-      // duplicate column name — 已是新 schema，无需处理
+    } catch (e) {
+      const msg: string = e instanceof Error ? e.message : `${e}`;
+      if (!msg.toLowerCase().includes('duplicate column')) {
+        throw new Error(`namespace ADD COLUMN sha256 迁移失败: ${msg}`);
+      }
+      // duplicate column name: sha256 — 已是新 schema，无需迁移
     }
     await this.store.executeSql(`CREATE INDEX IF NOT EXISTS idx_ns_parent ON ${TABLE}(parentId)`);
     await this.store.executeSql(`CREATE TABLE IF NOT EXISTS ${META_TABLE} (
@@ -62,10 +67,13 @@ export class NamespaceStore {
     }
     const rs = await this.store.querySql(`SELECT v FROM ${META_TABLE} WHERE k='${KEY_SYNC_VERSION}'`);
     let v = 0;
-    if (rs.goToNextRow()) {
-      v = rs.getLong(rs.getColumnIndex('v'));
+    try {
+      if (rs.goToNextRow()) {
+        v = rs.getLong(rs.getColumnIndex('v'));
+      }
+    } finally {
+      rs.close();
     }
-    rs.close();
     return v;
   }
 
@@ -173,10 +181,13 @@ export class NamespaceStore {
     const rs = await this.store.query(predicates,
       ['id', 'parentId', 'name', 'type', 'size', 'mtime', 'version', 'sha256']);
     const out: NamespaceNode[] = [];
-    while (rs.goToNextRow()) {
-      out.push(this.rowToNode(rs));
+    try {
+      while (rs.goToNextRow()) {
+        out.push(this.rowToNode(rs));
+      }
+    } finally {
+      rs.close();
     }
-    rs.close();
     return out;
   }
 
@@ -190,10 +201,13 @@ export class NamespaceStore {
     const rs = await this.store.query(predicates,
       ['id', 'parentId', 'name', 'type', 'size', 'mtime', 'version', 'sha256']);
     let root: NamespaceNode | null = null;
-    if (rs.goToNextRow()) {
-      root = this.rowToNode(rs);
+    try {
+      if (rs.goToNextRow()) {
+        root = this.rowToNode(rs);
+      }
+    } finally {
+      rs.close();
     }
-    rs.close();
     return root;
   }
 
@@ -206,12 +220,15 @@ export class NamespaceStore {
       SUM(CASE WHEN type='file' THEN 1 ELSE 0 END) AS files,
       SUM(CASE WHEN type='file' THEN size ELSE 0 END) AS bytes FROM ${TABLE}`);
     const s: NamespaceStat = { totalNodes: 0, fileCount: 0, totalSize: 0 };
-    if (rs.goToNextRow()) {
-      s.totalNodes = rs.getLong(rs.getColumnIndex('total'));
-      s.fileCount = rs.getLong(rs.getColumnIndex('files'));
-      s.totalSize = rs.getLong(rs.getColumnIndex('bytes'));
+    try {
+      if (rs.goToNextRow()) {
+        s.totalNodes = rs.getLong(rs.getColumnIndex('total'));
+        s.fileCount = rs.getLong(rs.getColumnIndex('files'));
+        s.totalSize = rs.getLong(rs.getColumnIndex('bytes'));
+      }
+    } finally {
+      rs.close();
     }
-    rs.close();
     return s;
   }
 
