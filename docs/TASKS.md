@@ -40,6 +40,7 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 | P2-8 | heal401 锚定审计（`wait_for` 存在性等待安全前提注记；结论：无隐患，不改断言） | `fa5c176` | `e2e/e2e.py` | 已入 main |
 | P2-5（移植） | `build.sh --doctor` 三机环境自诊断（移植 `5dd2d65` 的 `doctor()`，该分支不合并） | `2fb0cf1` | `build.sh` | 已入 main |
 | P2-4（移植） | 契约用例 25 → 27：开放 Range 到文件尾、sha256/ETag 与 `/namespace` 交叉核对（移植 `904d692` 的 2 条断言，该分支不合并） | `325ede2` | `tools/contract_check.py` | 已入 main |
+| A-3 | A-3 回归修复（SELFTEST_CASES 24→27 + --phase http 退出码） | `9bce11b`（合并 `9294483`） | `e2e/e2e.py` | 已入 main |
 
 补充（无任务号，但属于同一批提交，供核对）：`8c02ad2`（NAPI sha256 0 字节 ArrayBuffer UB）、`c076a59`（ArkTS `throw err` → `throw new Error()`）、`b8fa9d1`（mock register 必填校验 `required=[deviceName, platform]`）、`a1e354e`（H4 边界用例入库，selftest 用例 19–24）、`6267162`（`SELFTEST_CASES` 18→24）、`2640863`（P0-1b 收敛补丁 + NamespaceStore sha256 列迁移）。
 
@@ -59,9 +60,11 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 
 > 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
 
-## 3. 提交一览（`origin/main`，62 条，按时间倒序；截至 `325ede2`，本文档提交自身不列入）
+## 3. 提交一览（`origin/main`，64 条，按时间倒序；截至 `9294483`，本文档提交自身不列入）
 
 ```
+9294483 2027-01-02 merge: fix/e2e-selftest-cases-and-http-exit——A-3 回归修复（SELFTEST_CASES 24→27 + --phase http 退出码）
+9bce11b 2027-01-02 fix(e2e): SELFTEST_CASES 24→27 并修 --phase http 全过仍 exit=1
 325ede2 2027-01-02 test(contract): 补 2 条契约用例（开放 Range 到文件尾、sha256/ETag 元数据交叉核对）
 2fb0cf1 2027-01-02 feat(build): 移植三机环境自诊断 --doctor（源自 feat/build-doctor 5dd2d65）
 2aafe4e 2027-01-02 docs(tasks): 合并后同步台账与债务清单的实测记录
@@ -128,7 +131,7 @@ dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册�
 
 > 计数口径：`git rev-list --count origin/main` = 59（全部）；`--first-parent` = 27；`--no-merges` = 40。
 >
-> 本节前 13 条为 B/C 六个分支合并后新增的提交（2027-01-02），其后 46 条为初始基线 `f934766` 及更早的提交一览。
+> 本节前 15 条为 B/C 六个分支合并后新增的提交（2027-01-02），其后 46 条为初始基线 `f934766` 及更早的提交一览。
 > 合并提交（`Merge branch ...`）按 `--no-ff` 生成，用于保留各分支溯源；分支原始提交（`1a1ee2d`/`03de9be`/`64b899e`/`f12e147`/`b4bfadd`/`56a1b85`/`7c82189`）均可由
 > `git merge-base --is-ancestor <sha> origin/main` 验证已入 main。
 
