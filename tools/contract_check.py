@@ -5,9 +5,9 @@
 - 正例：状态码 + 响应必需字段/类型
 - 负例：错误 token→401、缺失必填字段→4xx、namespace 版本回退语义
 
-补充：POST /admin/namespace/add-file 仅在 mock 中实现、openapi.yaml 尚未收录，
-本脚本末尾以「mock 约定端点」直接固定用例校验（不参与 openapi 端点提取），
-是否补进 openapi.yaml 待 A 裁决。
+补充：POST /admin/namespace/add-file 仅在 mock 中实现，**故意不纳入**
+生产契约（docs/openapi.yaml 的描述里已标注）；本脚本末尾以「mock 约定端点」
+直接固定用例校验（不参与 openapi 端点提取）。
 
 用法：python tools/contract_check.py
 退出码：0=全过，非0=有FAIL
@@ -423,6 +423,7 @@ def run_checks(base_url, endpoints, schemas_required):
                         detail = f"status=200, mode=full, {len(resp['nodes'])} nodes, v={resp['version']}"
             record(name, ok, detail)
             namespace_version = resp.get("version") if ok and resp else None
+            namespace_nodes = resp.get("nodes") if (ok and resp) else None
 
             # 正例：增量拉取 since>0
             name = "GET /namespace?since=1 -- 正例（增量）"
@@ -441,6 +442,7 @@ def run_checks(base_url, endpoints, schemas_required):
         else:
             record("GET /namespace -- 正例", False, "注册失败，无 token")
             namespace_version = None
+            namespace_nodes = None
 
         # 负例：错误 token -> 401
         name = "GET /namespace?since=0 -- 负例（错误 token -> 401）"
@@ -461,6 +463,7 @@ def run_checks(base_url, endpoints, schemas_required):
     else:
         record("GET /namespace -- 契约缺失", False, "openapi.yaml 中未定义此端点")
         namespace_version = None
+        namespace_nodes = None
 
     # ========== GET /data/{nodeId} ==========
     if "/data/{nodeId}" in endpoints and "get" in endpoints["/data/{nodeId}"]:
@@ -503,6 +506,64 @@ def run_checks(base_url, endpoints, schemas_required):
                 else:
                     detail = (f"status=206, Content-Range={headers['content-range']}"
                               " (bytes start-end/total)")
+            record(name, ok, detail)
+
+            # 正例：开放 Range（bytes=0-）-> 206 到文件尾
+            name = "GET /data/3 -- 正例（开放 Range bytes=0- -> 206 到文件尾）"
+            status, body, headers = http_get_bytes(
+                base_url, "/data/3",
+                headers={"Authorization": f"Bearer {device_token}",
+                         "Range": "bytes=0-"},
+            )
+            ok = status == 206
+            detail = f"status={status}"
+            if ok:
+                cr = headers.get("content-range", "").strip()
+                content_len = headers.get("content-length", "")
+                m = re.fullmatch(r"bytes 0-(\d+)/(\d+)", cr)
+                if not m:
+                    ok = False; detail += f", bad Content-Range: {cr!r}"
+                elif (int(m.group(1)) != int(m.group(2)) - 1
+                      or int(m.group(2)) != len(body)):
+                    ok = False; detail += (
+                        f", Content-Range {cr} vs body {len(body)} bytes")
+                elif content_len != str(len(body)):
+                    ok = False; detail += (
+                        f", Content-Length {content_len!r} != body {len(body)}")
+                else:
+                    detail = (f"status=206, Content-Range={cr}, "
+                              f"body={len(body)} bytes to EOF")
+            record(name, ok, detail)
+
+            # 正例：sha256/ETag 与 /namespace 元数据交叉核对
+            name = "GET /data/3 -- 正例（sha256/ETag 与 /namespace 元数据一致）"
+            status, body, headers = http_get_bytes(
+                base_url, "/data/3",
+                headers={"Authorization": f"Bearer {device_token}"},
+            )
+            ok = status == 200
+            detail = f"status={status}"
+            if ok:
+                local_sha = hashlib.sha256(body).hexdigest()
+                hdr_sha = headers.get("x-content-sha256", "")
+                etag = headers.get("etag", "").strip()
+                if etag.startswith("W/"):
+                    etag = etag[2:].strip()
+                etag = etag.strip('"')
+                meta_sha = next(
+                    (n.get("sha256", "") for n in (namespace_nodes or [])
+                     if n.get("id") == 3), "")
+                if hdr_sha != local_sha:
+                    ok = False; detail += ", X-Content-Sha256 != local sha256"
+                elif not meta_sha:
+                    ok = False; detail += ", /namespace 中 id=3 无 sha256"
+                elif meta_sha != local_sha:
+                    ok = False; detail += ", /namespace sha256 != local sha256"
+                elif etag != local_sha:
+                    ok = False; detail += f", ETag {etag!r} != sha256"
+                else:
+                    detail = (f"status=200, sha256 三方一致 ({local_sha[:12]}…), "
+                              "ETag 与 sha 一致")
             record(name, ok, detail)
 
             # 正例：Range 越界 -> 416 + Content-Range: bytes */total
