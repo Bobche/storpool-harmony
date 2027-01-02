@@ -60,6 +60,7 @@
 - [x] **Ping/Pong Keepalive** - Connection keepalive mechanism — implemented 2027-01-02: inbound Ping auto-replies a same-id Pong (new `MessageType::Pong = 8`); outbound `send_ping(timeout)` / `keepalive()` / `is_keepalive_expired()` (`connection.rs:510/:633/:643`), defaults 10 s response timeout / 30 s interval; new `Ping{id}` payload plus frame helpers `encode_header`/`decode_header` (`messages/mod.rs:410/:419`). Same commit `dd02936` / merge `20b335e`; counted in the 27 passed above.
 - [x] **ClusterConfig Handling** - Full cluster config exchange — implemented 2027-01-02: `ClusterConfig::validate`, `send_cluster_config`/`recv_cluster_config`/`exchange_cluster_config` in `handshake.rs`; frame length + version check with `MAX_MESSAGE_SIZE` guard; commit `83b5016`, merged `7d01c63`.
 - [x] **Protocol Version Negotiation** - Verify BEP version compatibility — implemented 2027-01-02: `SUPPORTED_BEP_VERSIONS`/`check_protocol_version`/`negotiate_protocol_version` in `messages/mod.rs`; `decode_header` rejects unsupported versions (not silent pass-through); version negotiation tests in `messages/tests.rs`; commit `83b5016`, merged `7d01c63`.
+- [x] **Connection State Management** - Hello integration and state tracking — implemented 2027-01-02: shared state between connection and reader task (`ConnectionState`); auto-sets `Disconnected` on broken pipe / rate-limit violation; `is_hello_complete` mirrors `remote_hello`; terminal state fast-fails `send_ping`/`send_request`. Commit `9c3d33c`, merged `b64726b`.
 
 ### Performance Optimizations
 - [ ] **Zero-copy decoding** - Reduce memory copies
@@ -67,8 +68,8 @@
 - [ ] **Connection pooling** - Reuse connections where possible
 
 ### Security Hardening
-- [ ] **Certificate pinning** - Verify known devices
-- [ ] **Rate limiting** - Prevent DoS attacks
+- [x] **Certificate pinning** - Verify known devices — implemented 2027-01-02: `CertificatePins` (SHA-256 hex fingerprint set, optional opt-in; empty/unset keeps permissive default; matched = pass, unmatched = `Protocol` error with fingerprint). Commit `ec07ef2`, merged `8c5d51b`. 5 tests.
+- [x] **Rate limiting** - Prevent DoS attacks — implemented 2027-01-02: `InboundRateLimit` fixed-window, default 2000 frames/s (configurable); exceeding limit returns `Protocol` error, stops reader, drains pending, sets `Disconnected`. Commit `9c3d33c`, merged `b64726b`. 7 tests (included in K12 states).
 - [x] **Message size limits** - Enforce stricter limits — `MAX_MESSAGE_SIZE = 500 KiB` (`messages/mod.rs:471`) enforced in both `read_frame` (`connection.rs:211`) and `write_frame` (`connection.rs:187`), plus `send_cluster_config`/`recv_cluster_config` (`handshake.rs:179/:206`); oversized frames rejected with protocol error. Verified 2027-01-02.
 
 ## Known Bugs
@@ -85,6 +86,7 @@
 - [ ] Integration tests (missing)
 - [x] [wire_compat.rs](tests/wire_compat.rs) — 10 protocol conformance tests (2026-06-03)
 - [ ] Compatibility tests with Syncthing (missing)
+- [x] **Total**: 58 `#[test]`/`#[tokio::test]` (`cargo test -p bep-protocol` 58 passed, 2027-01-02; baseline 27 + K7/K10/K11 +19 + K12/K17 +7 + K16 +5)
 
 ### Integration Tests Needed
 1. Connect to real Syncthing instance
