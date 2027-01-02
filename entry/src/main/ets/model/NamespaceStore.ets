@@ -41,17 +41,27 @@ export class NamespaceStore {
       version INTEGER NOT NULL DEFAULT 0,
       sha256 TEXT NOT NULL DEFAULT ''
     )`);
-    // 既有库迁移（H4 后补 sha256 列）：仅忽略 duplicate column（列已存在）这一种
-    // 预期错误；其余错误（存储损坏/磁盘不足等）上抛，不得静默吞掉（DEBT #16）
+    // 既有库迁移（H4 后补 sha256 列，DEBT #16）：鸿蒙 relationalStore 会把
+    // duplicate column 上抛为通用文案「SQLite: Generic error.…」（JS 层拿不到
+    // duplicate column 字样），不能按错误文案甄别 → 先 PRAGMA table_info 探测
+    // 列是否已存在：已存在（新 schema/新建表）跳过；缺失才 ALTER，ALTER 失败
+    // （存储损坏/磁盘不足等真实错误）自然上抛，不静默吞掉。
+    const rsCols = await this.store.querySql(`PRAGMA table_info(${TABLE})`);
+    let hasSha256 = false;
     try {
+      const idxName: number = rsCols.getColumnIndex('name');
+      while (rsCols.goToNextRow()) {
+        if (rsCols.getString(idxName) === 'sha256') {
+          hasSha256 = true;
+          break;
+        }
+      }
+    } finally {
+      rsCols.close();
+    }
+    if (!hasSha256) {
       await this.store.executeSql(
         `ALTER TABLE ${TABLE} ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''`);
-    } catch (e) {
-      const msg: string = e instanceof Error ? e.message : `${e}`;
-      if (!msg.toLowerCase().includes('duplicate column')) {
-        throw new Error(`namespace ADD COLUMN sha256 迁移失败: ${msg}`);
-      }
-      // duplicate column name: sha256 — 已是新 schema，无需迁移
     }
     await this.store.executeSql(`CREATE INDEX IF NOT EXISTS idx_ns_parent ON ${TABLE}(parentId)`);
     await this.store.executeSql(`CREATE TABLE IF NOT EXISTS ${META_TABLE} (
