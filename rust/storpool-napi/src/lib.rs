@@ -105,6 +105,11 @@ extern "C" {
         msg: *const c_char,
         result: *mut napi_value,
     ) -> napi_status;
+    fn napi_throw_error(
+        env: napi_env,
+        code: *const c_char,
+        msg: *const c_char,
+    ) -> napi_status;
     fn napi_create_async_work(
         env: napi_env,
         async_resource: napi_value,
@@ -182,13 +187,40 @@ unsafe fn arg_string(
     Ok(String::from_utf8_lossy(&buf[..written]).into_owned())
 }
 
+/// NAPI 边界安全 CString 构造：字符串含内部 NUL（interior NUL）时不 panic，
+/// 改为 napi_throw_error 抛出 JS 可见的 TypeError 并返回 None，由调用点走错误路径。
+/// （DEBT.md §三 #6/#7/#8：Native 边界禁止动态字符串触发 .so panic/abort）
+unsafe fn cstr_or_throw(env: napi_env, which: &str, s: &str) -> Option<CString> {
+    match CString::new(s) {
+        Ok(cs) => Some(cs),
+        Err(_) => {
+            // 错误信息只引用上下文名（编译期字面量），不回显含 NUL 的动态内容；
+            // 回退分支为无 NUL 字面量，unwrap 不可达 panic
+            let msg = CString::new(format!(
+                "storpool-napi: invalid {which}: strings containing interior NUL are not allowed"
+            ))
+            .unwrap_or_else(|_| {
+                CString::new(
+                    "storpool-napi: invalid string: contains interior NUL and is not allowed",
+                )
+                .unwrap()
+            });
+            unsafe { napi_throw_error(env, ptr::null(), msg.as_ptr()) };
+            None
+        }
+    }
+}
+
 unsafe fn export_fn(
     env: napi_env,
     exports: napi_value,
     name: &str,
     f: unsafe extern "C" fn(napi_env, napi_callback_info) -> napi_value,
 ) {
-    let cname = CString::new(name).unwrap();
+    let cname = match cstr_or_throw(env, "export name", name) {
+        Some(cs) => cs,
+        None => return, // throw 已挂起，module_init 将以异常终止而非 .so 崩溃
+    };
     let mut fn_val: napi_value = ptr::null_mut();
     let st = unsafe {
         napi_create_function(env, cname.as_ptr(), name.len(), Some(f), ptr::null_mut(), &mut fn_val)
@@ -200,15 +232,23 @@ unsafe fn export_fn(
 }
 
 unsafe fn set_str(env: napi_env, obj: napi_value, key: &str, val: &str) {
+    // key 含内部 NUL → napi_throw_error + 跳过本属性设置，不 panic（DEBT §三 #7）
+    let ck = match cstr_or_throw(env, "property key", key) {
+        Some(cs) => cs,
+        None => return,
+    };
     let v = unsafe { make_string(env, val) };
-    let ck = CString::new(key).unwrap();
     unsafe { napi_set_named_property(env, obj, ck.as_ptr(), v) };
 }
 
 unsafe fn set_i64(env: napi_env, obj: napi_value, key: &str, val: i64) {
+    // key 含内部 NUL → napi_throw_error + 跳过本属性设置，不 panic（DEBT §三 #8）
+    let ck = match cstr_or_throw(env, "property key", key) {
+        Some(cs) => cs,
+        None => return,
+    };
     let mut v: napi_value = ptr::null_mut();
     if unsafe { napi_create_int64(env, val, &mut v) } == NAPI_OK {
-        let ck = CString::new(key).unwrap();
         unsafe { napi_set_named_property(env, obj, ck.as_ptr(), v) };
     }
 }
