@@ -2,16 +2,17 @@
 //!
 //! 实现BEP协议的连接层，包含完整的Hello消息交换
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{tcp, TcpStream};
 use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
 use syncthing_core::{
@@ -45,12 +46,14 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 pub struct BepRawConnection {
     /// 连接ID
     id: uuid::Uuid,
-    /// 底层流
-    stream: Arc<Mutex<TcpStream>>,
+    /// 底层流：读半部（K7 流水线的唯一读者是共享 reader 任务）
+    read_half: Arc<Mutex<tcp::OwnedReadHalf>>,
+    /// 底层流：写半部（与各等待者并发写头/载荷，永不与读互阻）
+    write_half: Arc<Mutex<tcp::OwnedWriteHalf>>,
     /// 连接状态
     state: RwLock<ConnectionState>,
     /// 连接统计
-    stats: RwLock<ConnectionStats>,
+    stats: Arc<RwLock<ConnectionStats>>,
     /// 远程地址
     remote_addr: SocketAddr,
     /// 本地地址
@@ -62,13 +65,23 @@ pub struct BepRawConnection {
     /// 对端的Hello信息
     remote_hello: RwLock<Option<Hello>>,
     /// 最后活动时间
-    last_activity: RwLock<Instant>,
+    last_activity: Arc<RwLock<Instant>>,
     /// 消息 id -> pending 等待者 的匹配表（K8 请求/响应 + K9 Ping/Pong）
-    pending: PendingRegistry,
+    pending: Arc<PendingRegistry>,
     /// 下一个 Request id 生成器
     next_request_id: AtomicI32,
     /// 下一个 Ping id 生成器
     next_ping_id: AtomicI64,
+    /// K7 共享 reader 的运行标志：关闭/断开时置 false。
+    reader: Arc<AtomicBool>,
+    /// K7 共享 reader 的退出原因（等待方 oneshot Closed 时透传真实断链原因）。
+    reader_error: Arc<RwLock<Option<String>>>,
+    /// 未被控制/匹配路径消费的入站帧缓存（K7：业务帧不丢弃，等待层取走）。
+    unconsumed: Arc<parking_lot::Mutex<VecDeque<(u8, MessageType, Vec<u8>)>>>,
+    /// K7 共享 reader 任务是否已启动（懒启动、幂等）。
+    reader_started: AtomicBool,
+    /// K7 共享 reader 任务句柄（Drop 时 abort 释放共享子状态）。
+    shared_reader: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
 /// 请求/响应与 Ping/Pong 的匹配表（K8/K9）。
@@ -146,12 +159,139 @@ impl PendingRegistry {
     }
 }
 
+/// K7 流水线：reader 任务的共享视图。
+///
+/// reader 任务仅持有这些 Arc 子状态、不持有 `Arc<Self>`，因此：
+/// - 任务与连接对象之间不形成引用环，断开/关闭后连接可正常 Drop；
+/// - 由唯一 reader 任务从底层流串行读帧并按 id 分发给 [`PendingRegistry`]；
+///   任何等待路径都不触碰字节流，单条请求超时/退出不会丢弃或撕坏
+///   其它请求的帧（修正旧实现“等待方各自抢读 read_frame、超时取消
+///   半途帧”的并发正确性问题）。
+#[derive(Clone)]
+struct ReaderHandle {
+    read_half: Arc<Mutex<tcp::OwnedReadHalf>>,
+    write_half: Arc<Mutex<tcp::OwnedWriteHalf>>,
+    pending: Arc<PendingRegistry>,
+    stats: Arc<RwLock<ConnectionStats>>,
+    last_activity: Arc<RwLock<Instant>>,
+    reader: Arc<AtomicBool>,
+    reader_error: Arc<RwLock<Option<String>>>,
+    unconsumed: Arc<parking_lot::Mutex<VecDeque<(u8, MessageType, Vec<u8>)>>>,
+}
+
+impl ReaderHandle {
+    /// 写入单个 BEP 帧：`[len: u32 BE][header: 2B][payload]`。
+    async fn write_frame(&self, msg_type: MessageType, payload: &[u8]) -> Result<()> {
+        let header = crate::messages::encode_header(msg_type, BEP_VERSION);
+        let total_len = header.len() + payload.len();
+        if total_len > MAX_MESSAGE_SIZE + MESSAGE_HEADER_LEN {
+            return Err(SyncthingError::protocol(format!(
+                "outgoing message too large: {} bytes",
+                total_len
+            )));
+        }
+
+        let mut stream = self.write_half.lock().await;
+        stream.write_u32(total_len as u32).await?;
+        stream.write_all(&header).await?;
+        stream.write_all(payload).await?;
+        stream.flush().await?;
+        drop(stream);
+
+        let mut stats = self.stats.write();
+        stats.messages_sent += 1;
+        drop(stats);
+        Ok(())
+    }
+
+    /// 读取单个 BEP 帧，返回 `(version, message_type, payload)`。
+    async fn read_frame(&self) -> Result<(u8, MessageType, Vec<u8>)> {
+        let mut stream = self.read_half.lock().await;
+        let total_len = stream.read_u32().await? as usize;
+        if total_len < MESSAGE_HEADER_LEN || total_len > MAX_MESSAGE_SIZE + MESSAGE_HEADER_LEN {
+            return Err(SyncthingError::protocol(format!(
+                "invalid incoming frame length: {}",
+                total_len
+            )));
+        }
+        let mut buf = vec![0u8; total_len];
+        stream.read_exact(&mut buf).await?;
+        drop(stream);
+
+        let (version, msg_type) = crate::messages::decode_header([buf[0], buf[1]])?;
+        let mut stats = self.stats.write();
+        stats.messages_received += 1;
+        drop(stats);
+        Ok((version, msg_type, buf[MESSAGE_HEADER_LEN..].to_vec()))
+    }
+
+    /// 单个入站帧的控制/匹配路径（与 [`BepRawConnection::handle_inbound_frame`] 同语义）。
+    async fn handle_inbound_frame(
+        &self,
+        _version: u8,
+        msg_type: MessageType,
+        payload: &[u8],
+    ) -> Result<bool> {
+        match msg_type {
+            MessageType::Ping => {
+                let ping: Ping = decode_message(payload)?;
+                let pong = Ping::new(ping.id);
+                let body = encode_message(&pong)?;
+                self.write_frame(MessageType::Pong, &body).await?;
+                *self.last_activity.write() = Instant::now();
+                Ok(true)
+            }
+            MessageType::Pong => {
+                let pong: Ping = decode_message(payload)?;
+                self.pending.complete_ping(pong.id, pong);
+                *self.last_activity.write() = Instant::now();
+                Ok(true)
+            }
+            MessageType::Response => {
+                let response: Response = decode_message(payload)?;
+                self.pending.complete_request(response.id, response);
+                *self.last_activity.write() = Instant::now();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// 读取一帧并执行控制/匹配路径。
+    async fn read_and_dispatch(&self) -> Result<()> {
+        let (version, msg_type, payload) = self.read_frame().await?;
+        let consumed = self.handle_inbound_frame(version, msg_type, &payload).await?;
+        if !consumed {
+            // 未消费的业务帧（Index/ClusterConfig 等）入缓存不丢弃，等待层取走。
+            self.unconsumed.lock().push_back((version, msg_type, payload));
+        }
+        Ok(())
+    }
+
+    /// K7 唯一读取循环：运行到流错误、解码失败或外部停止。退出时记录
+    /// 原因并清空匹配表——与旧实现“等待方读错误 → `pending.clear()`”
+    /// 的断开清理语义一致，等待方将以 `Closed` 感知。
+    async fn run(self) {
+        while self.reader.load(Ordering::SeqCst) {
+            if let Err(e) = self.read_and_dispatch().await {
+                *self.reader_error.write() = Some(e.to_string());
+                self.reader.store(false, Ordering::SeqCst);
+                self.pending.clear();
+                debug!("pipelined reader stopped: {}", e);
+                break;
+            }
+        }
+    }
+}
+
 impl BepRawConnection {
     /// 从TCP流创建新连接（客户端模式 - 先发Hello）
     ///
-    /// 用于传出连接（拨号）
+    /// 用于传出连接（拨号）。K7：在完整流上完成 Hello 交换后把 TCP 拆成
+    /// 读/写半部——此后唯一 reader 任务只占读半部，与各等待者的写路径
+    /// 永不互阻。
     pub async fn connect(
-        stream: TcpStream,
+        mut stream: TcpStream,
         device_name: &str,
         client_name: &str,
         client_version: &str,
@@ -163,41 +303,70 @@ impl BepRawConnection {
             .local_addr()
             .map_err(|e| SyncthingError::connection(format!("failed to get local addr: {}", e)))?;
 
-        let stream = Arc::new(Mutex::new(stream));
+        // 执行Hello交换（客户端模式：先发后收）
+        let our_hello = Self::create_hello(device_name, client_name, client_version);
+        info!(
+            "Sending Hello: device={} client={}/{}",
+            our_hello.device_name, our_hello.client_name, our_hello.client_version
+        );
+        let remote_hello = exchange_hello(&mut stream, &our_hello).await?;
+
+        // Hello 完成后拆分流：读半部交 reader 任务，写半部供帧发送。
+        let (read_half, write_half) = stream.into_split();
+
         let id = uuid::Uuid::new_v4();
+        // K7 流水线：reader 任务所需的共享子状态（不持有连接本体，避免引用环）
+        let pending = Arc::new(PendingRegistry::new());
+        let stats = Arc::new(RwLock::new(ConnectionStats {
+            connected_at: Some(chrono::Utc::now()),
+            ..Default::default()
+        }));
+        let last_activity = Arc::new(RwLock::new(Instant::now()));
+        let reader = Arc::new(AtomicBool::new(true));
+        let reader_error = Arc::new(RwLock::new(None));
+        let unconsumed = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
 
         let conn = Arc::new(Self {
             id,
-            stream: Arc::clone(&stream),
-            state: RwLock::new(ConnectionState::Connected),
-            stats: RwLock::new(ConnectionStats {
-                connected_at: Some(chrono::Utc::now()),
-                ..Default::default()
-            }),
+            read_half: Arc::new(Mutex::new(read_half)),
+            write_half: Arc::new(Mutex::new(write_half)),
+            state: RwLock::new(ConnectionState::ProtocolHandshakeComplete),
+            stats: stats.clone(),
             remote_addr,
             local_addr,
             conn_type: ConnectionType::Outgoing,
             device_id: RwLock::new(None),
-            remote_hello: RwLock::new(None),
-            last_activity: RwLock::new(Instant::now()),
-            pending: PendingRegistry::new(),
+            remote_hello: RwLock::new(Some(remote_hello.clone())),
+            last_activity,
+            pending,
             next_request_id: AtomicI32::new(1),
             next_ping_id: AtomicI64::new(1),
+            reader,
+            reader_error,
+            unconsumed,
+            reader_started: AtomicBool::new(false),
+            shared_reader: parking_lot::Mutex::new(None),
         });
 
-        // 执行Hello交换（客户端模式：先发后收）
-        let remote_hello = conn
-            .perform_hello(device_name, client_name, client_version)
-            .await?;
+        info!(
+            "Hello exchange complete: remote_device={} client={}/{}",
+            remote_hello.device_name, remote_hello.client_name, remote_hello.client_version
+        );
+
+        // 更新统计
+        conn.update_stats(|s| {
+            s.messages_sent += 1;
+            s.messages_received += 1;
+        });
 
         Ok((conn, remote_hello))
     }
 
     /// 从TCP流接受新连接（服务端模式 - 先收Hello）
     ///
-    /// 用于传入连接（监听）
+    /// 用于传入连接（监听）。K7：Hello 完成后拆分流，读/写各持一把锁。
     pub async fn accept(
-        stream: TcpStream,
+        mut stream: TcpStream,
         device_name: &str,
         client_name: &str,
         client_version: &str,
@@ -209,32 +378,57 @@ impl BepRawConnection {
             .local_addr()
             .map_err(|e| SyncthingError::connection(format!("failed to get local addr: {}", e)))?;
 
-        let stream = Arc::new(Mutex::new(stream));
+        // 执行Hello交换（服务端模式：先收后发）
+        let our_hello = Self::create_hello(device_name, client_name, client_version);
+        let remote_hello = exchange_hello_server(&mut stream, &our_hello).await?;
+
+        // Hello 完成后拆分流：读半部交 reader 任务，写半部供帧发送。
+        let (read_half, write_half) = stream.into_split();
+
         let id = uuid::Uuid::new_v4();
+        // K7 流水线：reader 任务所需的共享子状态（不持有连接本体，避免引用环）
+        let pending = Arc::new(PendingRegistry::new());
+        let stats = Arc::new(RwLock::new(ConnectionStats {
+            connected_at: Some(chrono::Utc::now()),
+            ..Default::default()
+        }));
+        let last_activity = Arc::new(RwLock::new(Instant::now()));
+        let reader = Arc::new(AtomicBool::new(true));
+        let reader_error = Arc::new(RwLock::new(None));
+        let unconsumed = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
 
         let conn = Arc::new(Self {
             id,
-            stream: Arc::clone(&stream),
-            state: RwLock::new(ConnectionState::Connected),
-            stats: RwLock::new(ConnectionStats {
-                connected_at: Some(chrono::Utc::now()),
-                ..Default::default()
-            }),
+            read_half: Arc::new(Mutex::new(read_half)),
+            write_half: Arc::new(Mutex::new(write_half)),
+            state: RwLock::new(ConnectionState::ProtocolHandshakeComplete),
+            stats: stats.clone(),
             remote_addr,
             local_addr,
             conn_type: ConnectionType::Incoming,
             device_id: RwLock::new(None),
-            remote_hello: RwLock::new(None),
-            last_activity: RwLock::new(Instant::now()),
-            pending: PendingRegistry::new(),
+            remote_hello: RwLock::new(Some(remote_hello.clone())),
+            last_activity,
+            pending,
             next_request_id: AtomicI32::new(1),
             next_ping_id: AtomicI64::new(1),
+            reader,
+            reader_error,
+            unconsumed,
+            reader_started: AtomicBool::new(false),
+            shared_reader: parking_lot::Mutex::new(None),
         });
 
-        // 执行Hello交换（服务端模式：先收后发）
-        let remote_hello = conn
-            .perform_hello_server(device_name, client_name, client_version)
-            .await?;
+        info!(
+            "Hello exchange complete (server): remote_device={} client={}/{}",
+            remote_hello.device_name, remote_hello.client_name, remote_hello.client_version
+        );
+
+        // 更新统计
+        conn.update_stats(|s| {
+            s.messages_sent += 1;
+            s.messages_received += 1;
+        });
 
         Ok((conn, remote_hello))
     }
@@ -251,83 +445,6 @@ impl BepRawConnection {
                 .unwrap_or_default()
                 .as_millis() as i64,
         }
-    }
-
-    /// 执行Hello交换（客户端模式）
-    ///
-    /// 发送我们的Hello，然后接收对方的Hello
-    async fn perform_hello(
-        &self,
-        device_name: &str,
-        client_name: &str,
-        client_version: &str,
-    ) -> Result<Hello> {
-        self.set_state(ConnectionState::TlsHandshakeComplete);
-
-        let our_hello = Self::create_hello(device_name, client_name, client_version);
-
-        info!(
-            "Sending Hello: device={} client={}/{}",
-            our_hello.device_name, our_hello.client_name, our_hello.client_version
-        );
-
-        let mut stream = self.stream.lock().await;
-        let remote_hello = exchange_hello(&mut *stream, &our_hello).await?;
-        drop(stream);
-
-        // 保存远程Hello信息
-        *self.remote_hello.write() = Some(remote_hello.clone());
-        self.set_state(ConnectionState::ProtocolHandshakeComplete);
-        *self.last_activity.write() = Instant::now();
-
-        info!(
-            "Hello exchange complete: remote_device={} client={}/{}",
-            remote_hello.device_name, remote_hello.client_name, remote_hello.client_version
-        );
-
-        // 更新统计
-        self.update_stats(|s| {
-            s.messages_sent += 1;
-            s.messages_received += 1;
-        });
-
-        Ok(remote_hello)
-    }
-
-    /// 执行Hello交换（服务端模式）
-    ///
-    /// 先接收对方的Hello，然后发送我们的Hello
-    async fn perform_hello_server(
-        &self,
-        device_name: &str,
-        client_name: &str,
-        client_version: &str,
-    ) -> Result<Hello> {
-        self.set_state(ConnectionState::TlsHandshakeComplete);
-
-        let our_hello = Self::create_hello(device_name, client_name, client_version);
-
-        let mut stream = self.stream.lock().await;
-        let remote_hello = exchange_hello_server(&mut *stream, &our_hello).await?;
-        drop(stream);
-
-        // 保存远程Hello信息
-        *self.remote_hello.write() = Some(remote_hello.clone());
-        self.set_state(ConnectionState::ProtocolHandshakeComplete);
-        *self.last_activity.write() = Instant::now();
-
-        info!(
-            "Hello exchange complete (server): remote_device={} client={}/{}",
-            remote_hello.device_name, remote_hello.client_name, remote_hello.client_version
-        );
-
-        // 更新统计
-        self.update_stats(|s| {
-            s.messages_sent += 1;
-            s.messages_received += 1;
-        });
-
-        Ok(remote_hello)
     }
 
     /// 获取连接ID
@@ -429,43 +546,16 @@ impl BepRawConnection {
 
     /// 写入单个 BEP 帧：`[len: u32 BE][header: 2B][payload]`。
     async fn write_frame(&self, msg_type: MessageType, payload: &[u8]) -> Result<()> {
-        let header = crate::messages::encode_header(msg_type, BEP_VERSION);
-        let total_len = header.len() + payload.len();
-        if total_len > MAX_MESSAGE_SIZE + MESSAGE_HEADER_LEN {
-            return Err(SyncthingError::protocol(format!(
-                "outgoing message too large: {} bytes",
-                total_len
-            )));
-        }
-
-        let mut stream = self.stream.lock().await;
-        stream.write_u32(total_len as u32).await?;
-        stream.write_all(&header).await?;
-        stream.write_all(payload).await?;
-        stream.flush().await?;
-        drop(stream);
-
-        self.update_stats(|s| s.messages_sent += 1);
-        Ok(())
+        self.reader_view().write_frame(msg_type, payload).await
     }
 
     /// 读取单个 BEP 帧，返回 `(version, message_type, payload)`。
+    ///
+    /// K7 后等待路径不再抢读（帧由共享 reader 分发），保留本原语供
+    /// 传入连接（接受方）等手动读帧角色与测试使用。
+    #[allow(dead_code)]
     async fn read_frame(&self) -> Result<(u8, MessageType, Vec<u8>)> {
-        let mut stream = self.stream.lock().await;
-        let total_len = stream.read_u32().await? as usize;
-        if total_len < MESSAGE_HEADER_LEN || total_len > MAX_MESSAGE_SIZE + MESSAGE_HEADER_LEN {
-            return Err(SyncthingError::protocol(format!(
-                "invalid incoming frame length: {}",
-                total_len
-            )));
-        }
-        let mut buf = vec![0u8; total_len];
-        stream.read_exact(&mut buf).await?;
-        drop(stream);
-
-        let (version, msg_type) = crate::messages::decode_header([buf[0], buf[1]])?;
-        self.update_stats(|s| s.messages_received += 1);
-        Ok((version, msg_type, buf[MESSAGE_HEADER_LEN..].to_vec()))
+        self.reader_view().read_frame().await
     }
 
     /// 处理单个入站帧的控制/匹配路径。
@@ -475,43 +565,91 @@ impl BepRawConnection {
     /// - 收到 Response：唤醒对应 Request 等待者（K8）。
     ///
     /// 返回 `true` 表示已被控制/匹配路径消费，`false` 表示需上层业务处理。
+    /// K7 流水线下由共享 reader 统一调用；上层手动分发亦复用本入口。
     pub async fn handle_inbound_frame(
         &self,
-        _version: u8,
+        version: u8,
         msg_type: MessageType,
         payload: &[u8],
     ) -> Result<bool> {
-        match msg_type {
-            MessageType::Ping => {
-                let ping: Ping = decode_message(payload)?;
-                let pong = Ping::new(ping.id);
-                let body = encode_message(&pong)?;
-                self.write_frame(MessageType::Pong, &body).await?;
-                *self.last_activity.write() = Instant::now();
-                Ok(true)
-            }
-            MessageType::Pong => {
-                let pong: Ping = decode_message(payload)?;
-                self.pending.complete_ping(pong.id, pong);
-                *self.last_activity.write() = Instant::now();
-                Ok(true)
-            }
-            MessageType::Response => {
-                let response: Response = decode_message(payload)?;
-                self.pending.complete_request(response.id, response);
-                *self.last_activity.write() = Instant::now();
-                Ok(true)
-            }
-            _ => Ok(false),
+        self.reader_view()
+            .handle_inbound_frame(version, msg_type, payload)
+            .await
+    }
+
+    /// 构造 reader 任务/帧读写原语共享的子状态视图。
+    fn reader_view(&self) -> ReaderHandle {
+        ReaderHandle {
+            read_half: Arc::clone(&self.read_half),
+            write_half: Arc::clone(&self.write_half),
+            pending: Arc::clone(&self.pending),
+            stats: Arc::clone(&self.stats),
+            last_activity: Arc::clone(&self.last_activity),
+            reader: Arc::clone(&self.reader),
+            reader_error: Arc::clone(&self.reader_error),
+            unconsumed: Arc::clone(&self.unconsumed),
+        }
+    }
+
+    /// 启动 K7 唯一共享 reader 任务（懒启动、幂等）。
+    ///
+    /// 所有 `send_request`/`send_ping` 调用点保证启动，使多条 in-flight 请求
+    /// 的响应由同一 reader 按 id 分发。无 tokio runtime 的纯同步环境退化为
+    /// “等待方不触碰流”的纯等待语义，帧需上层手动经 [`Self::handle_inbound_frame`]
+    /// 喂入。
+    fn ensure_shared_reader(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            debug!(
+                "Connection {}: no tokio runtime, pipelined reader not started",
+                self.id
+            );
+            return;
+        }
+        if self.reader_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let handle = tokio::spawn(ReaderHandle::run(self.reader_view()));
+        *self.shared_reader.lock() = Some(handle);
+    }
+
+    /// 取走一帧 reader 未消费的入站帧（如 Index/ClusterConfig 等业务帧），交上层处理（K7）。
+    pub fn take_unconsumed_frame(&self) -> Option<(u8, MessageType, Vec<u8>)> {
+        self.unconsumed.lock().pop_front()
+    }
+
+    /// 当前缓存的未消费上层帧数量。
+    pub fn unconsumed_frame_count(&self) -> usize {
+        self.unconsumed.lock().len()
+    }
+
+    /// oneshot 被 Closed 时的等待方错误：reader 已知断链原因时构造为
+    /// `io` 类错误（与旧实现“等待方 read 直接返回 io/disconnect 错误”
+    /// 保持一致的外部观察），否则按原有文案返回连接错误（K7）。
+    fn closed_error(&self, fallback: &str) -> SyncthingError {
+        match self.reader_error.read().as_deref() {
+            Some(reason) => SyncthingError::io(format!("{}: {}", fallback, reason)),
+            None => SyncthingError::connection(fallback),
         }
     }
 
     /// 主动发送 Ping 并等待同 id 的 Pong，超时可配置（K9）。
+    ///
+    /// K7：可与多条 Request 并发在途，由共享 reader 按 id 分发，互不串扰。
     pub async fn send_ping(&self, timeout: Duration) -> Result<Ping> {
+        self.ensure_shared_reader();
         let id = self.alloc_ping_id();
         let rx = self.pending.register_ping(id);
-        let body = encode_message(&Ping::new(id))?;
-        self.write_frame(MessageType::Ping, &body).await?;
+        let body = match encode_message(&Ping::new(id)) {
+            Ok(body) => body,
+            Err(e) => {
+                self.pending.remove_ping(id);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.write_frame(MessageType::Ping, &body).await {
+            self.pending.remove_ping(id);
+            return Err(e);
+        }
         self.await_pong(id, rx, timeout).await
     }
 
@@ -520,19 +658,22 @@ impl BepRawConnection {
         self.send_ping(DEFAULT_PING_TIMEOUT).await
     }
 
+    /// 纯 oneshot 等待 Pong（K7）：不读取底层流，超时/退出只清理自身登记，
+    /// 不影响其它在途请求，也不会撕坏字节流。
     async fn await_pong(
         &self,
         id: i64,
-        mut rx: oneshot::Receiver<Ping>,
+        rx: oneshot::Receiver<Ping>,
         timeout: Duration,
     ) -> Result<Ping> {
+        let mut rx = std::pin::pin!(rx);
         let deadline = Instant::now() + timeout;
         loop {
             match rx.try_recv() {
                 Ok(pong) => return Ok(pong),
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.pending.remove_ping(id);
-                    return Err(SyncthingError::connection("ping waiter cancelled"));
+                    return Err(self.closed_error("ping waiter cancelled"));
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
@@ -546,21 +687,18 @@ impl BepRawConnection {
                 )));
             }
 
-            match tokio::time::timeout(remaining, self.read_frame()).await {
-                Err(_) => {
+            match tokio::time::timeout(remaining, rx.as_mut()).await {
+                Ok(Ok(pong)) => return Ok(pong),
+                Ok(Err(_)) => {
+                    self.pending.remove_ping(id);
+                    return Err(self.closed_error("ping waiter cancelled"));
+                }
+                Err(_elapsed) => {
                     self.pending.remove_ping(id);
                     return Err(SyncthingError::timeout(format!(
                         "ping {} timed out after {:?}",
                         id, timeout
                     )));
-                }
-                Ok(Err(e)) => {
-                    self.pending.remove_ping(id);
-                    self.pending.clear();
-                    return Err(e);
-                }
-                Ok(Ok((version, msg_type, payload))) => {
-                    self.handle_inbound_frame(version, msg_type, &payload).await?;
                 }
             }
         }
@@ -569,12 +707,24 @@ impl BepRawConnection {
     /// 主动发送 Request 并等待同 id 的 Response，超时可配置（K8）。
     ///
     /// Request.id 由连接层自动分配并覆盖调用方传入值，保证匹配唯一。
+    /// 可在同一连接上并发调用多条（K7 流水线）：响应乱序返回时仍按 id
+    /// 匹配到各自的等待者，超时/取消不丢帧、不串包。
     pub async fn send_request(&self, mut request: Request, timeout: Duration) -> Result<Response> {
+        self.ensure_shared_reader();
         let id = self.alloc_request_id();
         request.id = id;
         let rx = self.pending.register_request(id);
-        let body = encode_message(&request)?;
-        self.write_frame(MessageType::Request, &body).await?;
+        let body = match encode_message(&request) {
+            Ok(body) => body,
+            Err(e) => {
+                self.pending.remove_request(id);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.write_frame(MessageType::Request, &body).await {
+            self.pending.remove_request(id);
+            return Err(e);
+        }
         self.await_response(id, rx, timeout).await
     }
 
@@ -583,19 +733,21 @@ impl BepRawConnection {
         self.send_request(request, DEFAULT_REQUEST_TIMEOUT).await
     }
 
+    /// 纯 oneshot 等待 Response（K7）：见 [`Self::await_pong`] 同款说明。
     async fn await_response(
         &self,
         id: i32,
-        mut rx: oneshot::Receiver<Response>,
+        rx: oneshot::Receiver<Response>,
         timeout: Duration,
     ) -> Result<Response> {
+        let mut rx = std::pin::pin!(rx);
         let deadline = Instant::now() + timeout;
         loop {
             match rx.try_recv() {
                 Ok(response) => return Ok(response),
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.pending.remove_request(id);
-                    return Err(SyncthingError::connection("request waiter cancelled"));
+                    return Err(self.closed_error("request waiter cancelled"));
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
@@ -609,21 +761,18 @@ impl BepRawConnection {
                 )));
             }
 
-            match tokio::time::timeout(remaining, self.read_frame()).await {
-                Err(_) => {
+            match tokio::time::timeout(remaining, rx.as_mut()).await {
+                Ok(Ok(response)) => return Ok(response),
+                Ok(Err(_)) => {
+                    self.pending.remove_request(id);
+                    return Err(self.closed_error("request waiter cancelled"));
+                }
+                Err(_elapsed) => {
                     self.pending.remove_request(id);
                     return Err(SyncthingError::timeout(format!(
                         "request {} timed out after {:?}",
                         id, timeout
                     )));
-                }
-                Ok(Err(e)) => {
-                    self.pending.remove_request(id);
-                    self.pending.clear();
-                    return Err(e);
-                }
-                Ok(Ok((version, msg_type, payload))) => {
-                    self.handle_inbound_frame(version, msg_type, &payload).await?;
                 }
             }
         }
@@ -645,6 +794,9 @@ impl BepRawConnection {
     }
 
     /// 仅测试用：从一个已建链的 TCP 流直接构造连接（跳过 Hello 交换）。
+    ///
+    /// K7：共享 reader 在首次 `send_request`/`send_ping` 时懒启动；测试中
+    /// 手动读帧的服务端角色不会启动 reader 任务，因此不与自己抢帧。
     #[cfg(test)]
     pub(crate) fn from_stream_for_test(stream: TcpStream) -> Arc<Self> {
         let remote_addr = stream
@@ -653,23 +805,36 @@ impl BepRawConnection {
         let local_addr = stream
             .local_addr()
             .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());
+        let pending = Arc::new(PendingRegistry::new());
+        let stats = Arc::new(RwLock::new(ConnectionStats {
+            connected_at: Some(chrono::Utc::now()),
+            ..Default::default()
+        }));
+        let last_activity = Arc::new(RwLock::new(Instant::now()));
+        let reader = Arc::new(AtomicBool::new(true));
+        let reader_error = Arc::new(RwLock::new(None));
+        let unconsumed = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
+        let (read_half, write_half) = stream.into_split();
         Arc::new(Self {
             id: uuid::Uuid::new_v4(),
-            stream: Arc::new(Mutex::new(stream)),
+            read_half: Arc::new(Mutex::new(read_half)),
+            write_half: Arc::new(Mutex::new(write_half)),
             state: RwLock::new(ConnectionState::Connected),
-            stats: RwLock::new(ConnectionStats {
-                connected_at: Some(chrono::Utc::now()),
-                ..Default::default()
-            }),
+            stats: stats.clone(),
             remote_addr,
             local_addr,
             conn_type: ConnectionType::Incoming,
             device_id: RwLock::new(None),
             remote_hello: RwLock::new(None),
-            last_activity: RwLock::new(Instant::now()),
-            pending: PendingRegistry::new(),
+            last_activity: last_activity.clone(),
+            pending: pending.clone(),
             next_request_id: AtomicI32::new(1),
             next_ping_id: AtomicI64::new(1),
+            reader: reader.clone(),
+            reader_error: reader_error.clone(),
+            unconsumed: unconsumed.clone(),
+            reader_started: AtomicBool::new(false),
+            shared_reader: parking_lot::Mutex::new(None),
         })
     }
 
@@ -678,11 +843,14 @@ impl BepRawConnection {
         info!("Closing connection {}", self.id());
 
         self.set_state(ConnectionState::Disconnecting);
+        // K7：先停共享 reader，再关底层流
+        self.reader.store(false, Ordering::SeqCst);
 
-        // 关闭底层流
-        let mut stream = self.stream.lock().await;
-        let _ = stream.shutdown().await;
-        drop(stream);
+        // 关闭底层流（写半部 shutdown 通知对端 FIN；reader 任务经对端
+        // 关闭/读错误自然退出，Drop 兜底 abort）
+        let mut write_half = self.write_half.lock().await;
+        let _ = write_half.shutdown().await;
+        drop(write_half);
 
         self.set_state(ConnectionState::Disconnected);
 
@@ -700,6 +868,11 @@ impl Drop for BepRawConnection {
         }
         // 断开时清理匹配表，唤醒所有等待者
         self.pending.clear();
+        // 停止 K7 reader 任务并释放其持有的共享子状态
+        self.reader.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.shared_reader.lock().take() {
+            handle.abort();
+        }
     }
 }
 
@@ -868,5 +1041,209 @@ mod tests {
         assert_eq!(pending.pending_pings(), 0);
         assert!(req_rx.await.is_err());
         assert!(ping_rx.await.is_err());
+    }
+
+    // ---- K7: 消息流水线（多条 in-flight 请求并发） ----
+
+    /// 构造测试 Request：`name` 同时作为期望回显的载荷。
+    fn pipelined_request(name: &str) -> Request {
+        Request {
+            id: 0, // 由连接层覆盖
+            folder: "default".to_string(),
+            name: name.to_string(),
+            offset: 0,
+            size: name.len() as i32,
+            hash: vec![],
+            from_temporary: false,
+            block_no: 0,
+        }
+    }
+
+    /// K7：三条请求并发在途，服务端按“到达顺序的反序”应答（乱序返回），
+    /// 共享 reader 仍必须把每条 Response 按 id 匹配回各自的等待者。
+    ///
+    /// 若实现退回“串行发出”（第一条未收到响应前不发第二条），本用例会因
+    /// 服务端等满 3 条请求才应答而死锁超时——即流水线能力的回归哨兵。
+    #[tokio::test]
+    async fn test_pipelined_concurrent_requests_out_of_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 服务端：收齐 3 条 Request 后按逆序回 Response，data 回显请求 name。
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let conn = BepRawConnection::from_stream_for_test(sock);
+            let mut requests = Vec::new();
+            while requests.len() < 3 {
+                let (_version, msg_type, payload) = conn.read_frame().await.unwrap();
+                assert_eq!(msg_type, MessageType::Request);
+                requests.push(decode_message::<Request>(&payload).unwrap());
+            }
+            for request in requests.into_iter().rev() {
+                let response = Response {
+                    id: request.id,
+                    data: request.name.into_bytes(),
+                    code: 0,
+                };
+                let body = encode_message(&response).unwrap();
+                conn.write_frame(MessageType::Response, &body).await.unwrap();
+            }
+        });
+
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let client = BepRawConnection::from_stream_for_test(client_sock);
+
+        // 三条请求并发发出（流水线），共享同一连接。
+        let (r1, r2, r3) = tokio::join!(
+            client.send_request(pipelined_request("alpha"), Duration::from_secs(3)),
+            client.send_request(pipelined_request("beta"), Duration::from_secs(3)),
+            client.send_request(pipelined_request("gamma"), Duration::from_secs(3)),
+        );
+
+        let mut ids = Vec::new();
+        for (response, name) in [(r1, "alpha"), (r2, "beta"), (r3, "gamma")] {
+            let response = response.unwrap_or_else(|e| panic!("request {name} failed: {e}"));
+            assert_eq!(
+                response.data,
+                name.as_bytes(),
+                "response payload must not be crossed between in-flight requests"
+            );
+            ids.push(response.id);
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "each in-flight request must own a unique id");
+        assert_eq!(
+            client.pending().pending_requests(),
+            0,
+            "all waiters must be cleaned up"
+        );
+
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    /// K7：单条请求超时只影响自己——其它在途请求仍正常完成、匹配表清理，
+    /// 超时不会取消半途读取从而撕坏/丢弃其它请求的帧。
+    #[tokio::test]
+    async fn test_pipelining_timeout_isolated_and_stream_intact() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 服务端：忽略 name=="slow" 的请求，其余回显。
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let conn = BepRawConnection::from_stream_for_test(sock);
+            let mut answered = 0;
+            while answered < 2 {
+                let (_version, msg_type, payload) = conn.read_frame().await.unwrap();
+                assert_eq!(msg_type, MessageType::Request);
+                let request = decode_message::<Request>(&payload).unwrap();
+                if request.name == "slow" {
+                    continue; // 故意不回答
+                }
+                let response = Response {
+                    id: request.id,
+                    data: request.name.into_bytes(),
+                    code: 0,
+                };
+                let body = encode_message(&response).unwrap();
+                conn.write_frame(MessageType::Response, &body).await.unwrap();
+                answered += 1;
+            }
+        });
+
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let client = BepRawConnection::from_stream_for_test(client_sock);
+
+        // 正常请求 (fast1) 与永不应答的请求 (slow, 300ms 超时) 并发在途。
+        let (fast, slow) = tokio::join!(
+            client.send_request(pipelined_request("fast1"), Duration::from_secs(3)),
+            client.send_request(pipelined_request("slow"), Duration::from_millis(300)),
+        );
+
+        let fast = fast.expect("sibling request must not be affected by another one's timeout");
+        assert_eq!(fast.data, b"fast1");
+
+        let err = slow.expect_err("unanswered request must time out");
+        assert!(
+            matches!(err, SyncthingError::Timeout { .. }),
+            "expected timeout error, got {err:?}"
+        );
+        assert_eq!(
+            client.pending().pending_requests(),
+            0,
+            "timed-out waiter must remove only its own entry"
+        );
+
+        // 超时后字节流完好：再来一轮往返必须照常成功。
+        let next = client
+            .send_request(pipelined_request("fast2"), Duration::from_secs(3))
+            .await
+            .expect("stream must remain usable after a peer request timeout");
+        assert_eq!(next.data, b"fast2");
+        assert_eq!(client.pending().pending_requests(), 0);
+
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    /// K7：Request 与保活 Ping 混合并发在途，共享 reader 统一按类型/id 分发，
+    /// Response 与 Pong 互不串扰（K8 + K9 同一条流水线）。
+    #[tokio::test]
+    async fn test_pipelining_mixes_request_and_ping() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 服务端：Request 回 Response（data=请求 id 字节），Ping 经
+        // handle_inbound_frame 自动回同 id Pong。
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let conn = BepRawConnection::from_stream_for_test(sock);
+            let mut answered = 0;
+            while answered < 2 {
+                let (version, msg_type, payload) = conn.read_frame().await.unwrap();
+                let is_request = msg_type == MessageType::Request;
+                if is_request {
+                    let request = decode_message::<Request>(&payload).unwrap();
+                    let response = Response {
+                        id: request.id,
+                        data: vec![request.id as u8],
+                        code: 0,
+                    };
+                    let body = encode_message(&response).unwrap();
+                    conn.write_frame(MessageType::Response, &body).await.unwrap();
+                    answered += 1;
+                } else {
+                    assert!(conn
+                        .handle_inbound_frame(version, msg_type, &payload)
+                        .await
+                        .unwrap());
+                }
+            }
+        });
+
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let client = BepRawConnection::from_stream_for_test(client_sock);
+
+        let (pong, r1, r2) = tokio::join!(
+            client.send_ping(Duration::from_secs(3)),
+            client.send_request(pipelined_request("m1"), Duration::from_secs(3)),
+            client.send_request(pipelined_request("m2"), Duration::from_secs(3)),
+        );
+
+        let pong = pong.expect("ping must be answered with pong on the same pipeline");
+        let r1 = r1.expect("first request must match its response");
+        let r2 = r2.expect("second request must match its response");
+
+        assert_eq!(r1.data, vec![r1.id as u8]);
+        assert_eq!(r2.data, vec![r2.id as u8]);
+        assert_ne!(r1.id, r2.id);
+        assert_eq!(client.pending().pending_requests(), 0);
+        assert_eq!(client.pending().pending_pings(), 0);
+        let _ = pong.id;
+
+        client.close().await.unwrap();
+        server.await.unwrap();
     }
 }
