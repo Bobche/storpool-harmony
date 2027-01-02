@@ -5,6 +5,7 @@
 - 更新：round 8 合入后同步于 `main` = `8a392b0`（2027-01-02，C-7：新增 A-4 `20b335e`/`dd02936`、B-7 `8a392b0`/`ab96400`）
 - 更新：round 9 合入后同步于 `main` = `d81140f`（2027-01-02，C-8：新增 A-8 `1fd066b`/`10fb864`/`b0cd7d2`、B-8 `8cdf19f`/`4b5f737`）
 - 更新：round 10 合入后同步于 `main` = `d58b036`（2027-01-02，C-9：新增 A-9 `7d01c63`/`83b5016`、B-9 `d58b036`/`5084b98`、C-8 `82c6624`/`308c569`）
+- 更新：round 11 合入后同步于 `main` = `ab64b32`（2027-01-02，C-10：新增 A-10 `8c5d51b`/`ec07ef2`、B-10 `b64726b`/`9c3d33c`、同步 C-9 `ab64b32`/`85f7536`）
 - 证据来源：`git log --oneline origin/main` + `git show --name-only` + `git merge-base --is-ancestor`
 - 规则：**只列 git 可证实的落地项**；任务号只在提交信息或受版本控制的文件里出现过才算有定义；缺号标「无定义（待裁决）」，**不臆造任务内容**。
 - 复现命令：
@@ -50,6 +51,8 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 | B-8 | DEBT §三 #6/#7/#8 NAPI unwrap 边界加固：`export_fn` name、`set_str` key、`set_i64` key 三处 `CString::new().unwrap()` 改为 `cstr_or_throw`（`napi_throw_error` 错误路径，不 panic）；#5/#9 字面量回退保留 | `4b5f737`（合并 `8cdf19f`） | `rust/storpool-napi/src/lib.rs` | 已入 main |
 | A-9 | bep-protocol K10 ClusterConfig 校验/交换（`ClusterConfig::validate`、`send_cluster_config`/`recv_cluster_config`/`exchange_cluster_config`，`handshake.rs`；帧长上限受 `MAX_MESSAGE_SIZE` 保护）+ K11 协议版本协商（`SUPPORTED_BEP_VERSIONS`/`check_protocol_version`/`negotiate_protocol_version`，`messages/mod.rs`；`decode_header` 拒绝不支持版本） | `83b5016`（合并 `7d01c63`） | `rust/vendor/bep-protocol/src/handshake.rs`、`messages/mod.rs`、`messages/tests.rs` | 已入 main（bep 单测 46 passed） |
 | B-9 | bep-protocol K7 消息流水线（connection 读写半部拆分 `read_half`/`write_half`，共享 reader 按消息 id 派发，`await_pong`/`await_response` 改纯 oneshot 等待；新增 `take_unconsumed_frame`/`unconsumed_frame_count`；3 个流水线测试） | `5084b98`（合并 `d58b036`） | `rust/vendor/bep-protocol/src/connection.rs` | 已入 main（bep 单测 46 passed） |
+| A-10 | bep-protocol K16 证书固定（`CertificatePins` SHA-256 hex 指纹集，可选 opts-in；空集/未启用保持 permissive 默认；命中放行，未命中返回带指纹 `Protocol` 错误） | `ec07ef2`（合并 `8c5d51b`） | `rust/vendor/bep-protocol/src/handshake.rs` | 已入 main（5 个测试，合并后 cargo test 51 passed） |
+| B-10 | bep-protocol K12 连接状态管理整合（state 共享 reader，断链/限速置 `Disconnected`，`is_hello_complete` 与 `remote_hello` 一致，终态 `send_ping`/`send_request` 快速失败）+ K17 入站帧速率限制（`InboundRateLimit` 固定窗口，默认 2000 帧/s 可配置；超限返回 `Protocol` 错误/停 reader/清 pending/置 `Disconnected`） | `9c3d33c`（合并 `b64726b`） | `rust/vendor/bep-protocol/src/connection.rs` | 已入 main（7 个测试，合并后 cargo test 58 passed） |
 
 补充（无任务号，但属于同一批提交，供核对）：`8c02ad2`（NAPI sha256 0 字节 ArrayBuffer UB）、`c076a59`（ArkTS `throw err` → `throw new Error()`）、`b8fa9d1`（mock register 必填校验 `required=[deviceName, platform]`）、`a1e354e`（H4 边界用例入库，selftest 用例 19–24）、`6267162`（`SELFTEST_CASES` 18→24）、`2640863`（P0-1b 收敛补丁 + NamespaceStore sha256 列迁移）。
 
@@ -69,9 +72,15 @@ grep -rn "P0-1\|P1-7\|P2-3" --include='*.py' --include='*.ets' --include='*.md' 
 
 > 说明：`git log --all` 含所有远端跟踪分支；`P2-4`/`P2-5` 的提交本身不在 `origin/main` 的祖先链上（`git merge-base --is-ancestor` 非 0）。
 
-## 3. 提交一览（`origin/main`，85 条，按时间倒序；截至 `d58b036`，本文档提交自身不列入，round 9 文档同步提交 `d81140f`/`6b29701` 与本轮 `82c6624`/`308c569` 同理未列）
+## 3. 提交一览（`origin/main`，按时间倒序；截至 `ab64b32`，本文档提交自身不列入）
 
 ```
+ab64b32 2027-01-02 merge: docs/round11-sync——C-9 文档同步 round 10
+85f7536 2027-01-02 docs(round11): 同步 round 10 已合入事实（C-9：KNOWN_ISSUES K7/K10/K11/K18、DEBT §4.2/§4.4/K19、TASKS A-9/B-9）
+b64726b 2027-01-02 merge: feat/bep-state-ratelimit——B-10 K12 连接状态管理整合 + K17 入站帧速率限制
+9c3d33c 2027-01-02 feat(bep): K12 ConnectionState 共享 reader 终态快速失败 + K17 InboundRateLimit 固定窗口
+8c5d51b 2027-01-02 merge: feat/bep-cert-pinning——A-10 K16 证书固定
+ec07ef2 2027-01-02 feat(bep): K16 CertificatePins SHA-256 hex 指纹集证书固定
 d58b036 2027-01-02 merge: feat/bep-pipelining——B-9 K7 消息流水线（connection 读写半部拆分、共享 reader 按 id 派发、oneshot 等待、take_unconsumed_frame）
 5084b98 2027-01-02 feat(bep): K7 消息流水线——读写半部拆分 + 共享 reader 任务按 id 派发 + 3 个流水线测试
 7d01c63 2027-01-02 merge: feat/bep-clusterconfig-version——A-9 K10 ClusterConfig 校验/交换 + K11 协议版本协商
@@ -155,9 +164,9 @@ fd72cb2 2026-10-17 P0-1/P0-2 修复：增量同步 tombstone 删除语义+游标
 dc23686 2026-10-17 基线：H0b~H3 现状入库（Rust NAPI 桥 + 设备注册心跳 + 元数据同步 + 后台保活 + mock 控制面 + 双 ABI .so）
 ```
 
-> 计数口径：`git rev-list --count origin/main` = 85（全部）；`--first-parent` = 42；`--no-merges` = 56（含 round 10 新增 3 个 merge + 3 个 branch commit）。
+> 计数口径：`git rev-list --count origin/main` = 91（全部，推算值 = 85 + round 11 6 个提交，请以实测为准）；`--first-parent` = 45（推算）；`--no-merges` = 59（推算，含 round 11 新增 3 个 merge + 3 个 branch commit）。
 >
-> 本节前 32 条为 round 7/8/9/10 新增的提交（2027-01-02；顶部 6 条为 round 10 的 A-9/B-9/C-8 业务链，随后 4 条为 round 8 的 A-4/B-7 业务链，再后 7 条为 round 9 的 A-8/B-8/文档同步，其后 15 条为 B/C 六个分支合并后新增），其后 53 条为初始基线 `f934766` 及更早的提交一览。
+> 本节顶部 6 条为 round 11 新增的提交（2027-01-02；ab64b32/85f7536/b64726b/9c3d33c/8c5d51b/ec07ef2），随后 6 条为 round 10 的 A-9/B-9/C-8 业务链
 > 合并提交（`Merge branch ...`）按 `--no-ff` 生成，用于保留各分支溯源；分支原始提交（`1a1ee2d`/`03de9be`/`64b899e`/`f12e147`/`b4bfadd`/`56a1b85`/`7c82189`）均可由
 > `git merge-base --is-ancestor <sha> origin/main` 验证已入 main。
 

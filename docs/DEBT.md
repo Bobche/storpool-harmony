@@ -74,7 +74,7 @@
 | K4 | 消息编解码未对 BEP 验证 | `messages/mod.rs` | 自定义编码近似 protobuf |
 | K5 | 错误处理可能不完整 | 全部模块 | KNOWN_ISSUES 原文列于 General Status |
 
-### 4.2 缺少的 BEP v1 必备能力（7 项；K7/K8/K9/K10/K11 已实现（2027-01-02，见下注），其余 2 项 `[ ]`：K6 LZ4、K12 Hello 整合未实现）
+### 4.2 缺少的 BEP v1 必备能力（7 项；K7/K8/K9/K10/K11/K12 已实现（2027-01-02，见下注），其余 1 项 `[ ]`：K6 LZ4 未实现）
 
 | # | 功能 | 判定文件 |
 |---|------|----------|
@@ -84,13 +84,15 @@
 | K9 | Ping/Pong 保活 —— **✅ 已实现**（见下注） | `connection.rs` |
 | K10 | ClusterConfig 完整交换 —— **✅ 已实现**（见下注） | `handshake.rs` |
 | K11 | 协议版本协商 —— **✅ 已实现**（见下注） | `messages/mod.rs` |
-| K12 | 连接状态管理基础（Hello 交换未整合） | `connection.rs` |
+| K12 | 连接状态管理整合 —— **✅ 已实现**（见下注） | `connection.rs` |
 
 > **K8/K9 已实现**（提交 `dd02936`，合并 `20b335e`，2027-01-02 入 main）：K8 用 `PendingRegistry`（`connection.rs:81`）按消息 id 挂接 oneshot 等待者，请求完成 / `send_request` 超时 / 连接断开（close+Drop）时清理条目，杜绝串包与泄漏；K9 入站 Ping 自动回同 id Pong（新增 `MessageType::Pong = 8`，`messages/mod.rs:85`），出站 `send_ping`（`connection.rs:510`）/ `keepalive`（`:633`）/ `is_keepalive_expired`（`:643`），默认 10s 响应超时 / 30s 保活间隔；另新增 `Ping{id}` 载荷与帧头 `encode_header`/`decode_header`（`messages/mod.rs:410/:419`）。bep-protocol test 现为 46 个（`messages/tests.rs` 12 + `connection.rs` 8 + `handshake.rs` 7 + 流水线/K10/K11 新增 19 个），46 passed。
 >
 > **K10/K11 已实现**（提交 `83b5016`，合并 `7d01c63`，2027-01-02 入 main）：K10 `ClusterConfig::validate`、`send_cluster_config`/`recv_cluster_config`/`exchange_cluster_config` 位于 `handshake.rs`（`exchange_cluster_config` 先发后收与对端对称），帧长上限受 `MAX_MESSAGE_SIZE` 保护；K11 `SUPPORTED_BEP_VERSIONS`/`check_protocol_version`/`negotiate_protocol_version` 位于 `messages/mod.rs`（`decode_header` 对不受支持版本返回 protocol 错误，不静默放行），版本协商测试位于 `messages/tests.rs`。
 >
-> **K7 已实现**（提交 `5084b98`，合并 `d58b036`，2027-01-02 入 main）：connection 读写半部拆分（`read_half`/`write_half`，`connection.rs:50-52`），共享 reader 任务按消息 id 经 `PendingRegistry` 派发；`await_pong`/`await_response` 改为纯 oneshot 等待（不抢读字节流）；新增 `take_unconsumed_frame`/`unconsumed_frame_count` 交上层处理业务帧；新增 3 个流水线测试（`connection.rs`）。bep-protocol `#[test]`/`#[tokio::test]` 合计 46 个，46 passed。其余项（LZ4、K12 Hello 整合）仍未实现。
+> **K7 已实现**（提交 `5084b98`，合并 `d58b036`，2027-01-02 入 main）：connection 读写半部拆分（`read_half`/`write_half`，`connection.rs:50-52`），共享 reader 任务按消息 id 经 `PendingRegistry` 派发；`await_pong`/`await_response` 改为纯 oneshot 等待（不抢读字节流）；新增 `take_unconsumed_frame`/`unconsumed_frame_count` 交上层处理业务帧；新增 3 个流水线测试（`connection.rs`）。bep-protocol `#[test]`/`#[tokio::test]` 合计 46 个，46 passed。其余项（LZ4）仍未实现。
+>
+> **K12 已实现**（提交 `9c3d33c`，合并 `b64726b`，2027-01-02 入 main）：connection state 共享 reader 任务（`ConnectionState`）；断链与速率限制违规自动置 `Disconnected`；`is_hello_complete` 与 `remote_hello` 保持一致；终态 `send_ping`/`send_request` 快速失败返回错误；7 个测试（`connection.rs`）。bep-protocol `#[test]`/`#[tokio::test]` 合计 58 个，58 passed（27 + K7/K10/K11 +19 + K12/K17 +7 + K16 +5）。
 
 ### 4.3 性能优化（3 项，均 `[ ]`）
 
@@ -100,21 +102,25 @@
 | K14 | Buffered I/O | `[ ]` |
 | K15 | Connection pooling | `[ ]` |
 
-### 4.4 安全加固（3 项，均 `[ ]`）
+### 4.4 安全加固（3 项；K16/K17/K18 已实现，全部闭环）
 
 | # | 项 | 判定 |
 |---|-----|------|
-| K16 | 证书固定（certificate pinning） | `[ ]` |
-| K17 | 速率限制（DoS 面） | `[ ]` |
+| K16 | 证书固定（certificate pinning） —— **✅ 已实现**（见下注） | `[x]` |
+| K17 | 速率限制（DoS 面） —— **✅ 已实现**（见下注） | `[x]` |
 | K18 | 消息大小上限 —— **✅ 已实现**（见下注） | `[x]` |
 
 > **K18 已实现**：`MAX_MESSAGE_SIZE = 500 KiB`（`messages/mod.rs:471`）在 `read_frame`（`connection.rs:211`）和 `write_frame`（`connection.rs:187`）中生效，超限帧以 protocol 错误拒绝；`send_cluster_config`/`recv_cluster_config`（`handshake.rs:179/:206`）同样受保护。此条在 K7/K10/K11 实现前已存在但未标注；现经核实标 `[x]`。
+>
+> **K16 已实现**（提交 `ec07ef2`，合并 `8c5d51b`，2027-01-02 入 main）：`CertificatePins` 位于 `handshake.rs`，SHA-256 hex 指纹集（可选 opts-in），空集/未启用时保持 permissive 默认不变；命中放行，未命中返回 `Protocol` 错误（含对端指纹）。5 个测试（`handshake.rs`）。
+>
+> **K17 已实现**（提交 `9c3d33c`，合并 `b64726b`，2027-01-02 入 main）：`InboundRateLimit` 固定窗口，位于 `connection.rs`，默认 2000 帧/s（可配置）；超限返回 `Protocol` 错误、停 reader 任务、清空 pending 注册表、置 `Disconnected`。7 个测试（`connection.rs`，与 K12 同批）。
 
 ### 4.5 测试覆盖（3 项）
 
 | # | 项 | 现状（f934766 静态核对） |
 |---|-----|--------------------------|
-| K19 | 单元测试 | 46 个 `#[test]`/`#[tokio::test]`：`messages/tests.rs` 12、`connection.rs` 8、`handshake.rs` 7 + K7/K10/K11 新增 19 个（`cargo test -p bep-protocol` 46 passed） |
+| K19 | 单元测试 | 58 个 `#[test]`/`#[tokio::test]`：`messages/tests.rs` 12、`connection.rs` 8、`handshake.rs` 7 + K7/K10/K11 新增 19、K12/K17 新增 7、K16 新增 5（`cargo test -p bep-protocol` 58 passed，2027-01-02） |
 | K20 | 集成测试 | 缺失（`tests/` 目录不存在） |
 | K21 | Syncthing 兼容性测试 | 缺失（需真实对端） |
 
