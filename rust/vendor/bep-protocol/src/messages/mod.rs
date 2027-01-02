@@ -315,6 +315,78 @@ pub struct ClusterConfig {
     pub secondary: bool,
 }
 
+/// Syncthing 设备 ID 长度（SHA-256，32 字节），用于 ClusterConfig 载荷校验（K10）。
+pub const DEVICE_ID_LEN: usize = 32;
+
+impl ClusterConfig {
+    /// 校验 ClusterConfig 交换语义前置条件（K10），发送/接收两侧均应调用。
+    ///
+    /// 仅校验可由 BEP 字段定义推出的协议级语义，不做业务筛选、不臆造额外约束：
+    /// - folder id 非空且在本配置内唯一；
+    /// - folder type / stop reason 与 device compression 必须为合法枚举值；
+    /// - folder 内 device id 必须为 32 字节（SHA-256 DeviceID）且不重复。
+    pub fn validate(&self) -> crate::Result<()> {
+        let mut seen_folders = std::collections::HashSet::new();
+        for folder in &self.folders {
+            if folder.id.is_empty() {
+                return Err(crate::SyncthingError::protocol(
+                    "ClusterConfig: folder id must not be empty",
+                ));
+            }
+            if !seen_folders.insert(folder.id.as_str()) {
+                return Err(crate::SyncthingError::protocol(format!(
+                    "ClusterConfig: duplicate folder id: {}",
+                    folder.id
+                )));
+            }
+            folder.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl WireFolder {
+    /// 校验 folder 载荷（K10）：枚举值合法性 + device id 长度/唯一性。
+    fn validate(&self) -> crate::Result<()> {
+        if FolderType::try_from(self.r#type).is_err() {
+            return Err(crate::SyncthingError::protocol(format!(
+                "ClusterConfig: folder {}: unknown folder type: {}",
+                self.id, self.r#type
+            )));
+        }
+        if FolderStopReason::try_from(self.stop_reason).is_err() {
+            return Err(crate::SyncthingError::protocol(format!(
+                "ClusterConfig: folder {}: unknown stop reason: {}",
+                self.id, self.stop_reason
+            )));
+        }
+        let mut seen_devices = std::collections::HashSet::new();
+        for device in &self.devices {
+            if device.id.len() != DEVICE_ID_LEN {
+                return Err(crate::SyncthingError::protocol(format!(
+                    "ClusterConfig: folder {}: device id must be {} bytes, got {}",
+                    self.id,
+                    DEVICE_ID_LEN,
+                    device.id.len()
+                )));
+            }
+            if Compression::try_from(device.compression).is_err() {
+                return Err(crate::SyncthingError::protocol(format!(
+                    "ClusterConfig: folder {}: unknown device compression: {}",
+                    self.id, device.compression
+                )));
+            }
+            if !seen_devices.insert(device.id.as_slice()) {
+                return Err(crate::SyncthingError::protocol(format!(
+                    "ClusterConfig: folder {}: duplicate device id",
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct WireDevice {
     #[prost(bytes, tag = "1")]
@@ -404,6 +476,38 @@ pub const MESSAGE_HEADER_LEN: usize = 2;
 /// Default BEP protocol version placed in the frame header.
 pub const BEP_VERSION: u8 = 1;
 
+/// 本实现支持的 BEP 协议版本集合（K11）。当前仅 BEP v1。
+pub const SUPPORTED_BEP_VERSIONS: &[u8] = &[BEP_VERSION];
+
+/// 校验对端声明的 BEP 协议版本是否受支持（K11）。
+///
+/// 不受支持的版本返回明确的 protocol 错误，绝不静默放行。
+pub fn check_protocol_version(version: u8) -> crate::Result<()> {
+    if SUPPORTED_BEP_VERSIONS.contains(&version) {
+        Ok(())
+    } else {
+        let supported: Vec<String> = SUPPORTED_BEP_VERSIONS
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        Err(crate::SyncthingError::protocol(format!(
+            "unsupported BEP protocol version: {} (supported: [{}])",
+            version,
+            supported.join(", ")
+        )))
+    }
+}
+
+/// 协商协议版本并返回协商结果（K11）。
+///
+/// 协商策略：双方采用对端帧头声明的版本（当前受支持集合仅含 [`BEP_VERSION`]，
+/// 因此协商结果恒为 v1）。读取协商结果即读取本函数返回的版本号；
+/// 对端版本不受支持时返回 protocol 错误。
+pub fn negotiate_protocol_version(remote_version: u8) -> crate::Result<u8> {
+    check_protocol_version(remote_version)?;
+    Ok(remote_version)
+}
+
 /// Encode a 2-byte BEP frame header.
 ///
 /// Layout: `byte0 = (version << 4) | (msg_type >> 8)`, `byte1 = msg_type & 0xFF`.
@@ -416,8 +520,13 @@ pub fn encode_header(msg_type: MessageType, version: u8) -> [u8; MESSAGE_HEADER_
 }
 
 /// Decode a 2-byte BEP frame header into `(version, message_type)`.
+///
+/// K11：解码时即校验协议版本，不受支持的版本返回 protocol 错误而不是静默放行；
+/// 连接消息处理路径（`read_frame` → `decode_header`）因此自动拒绝异常版本帧。
+/// 返回的 `version` 即协商结果（已通过 [`check_protocol_version`]）。
 pub fn decode_header(header: [u8; MESSAGE_HEADER_LEN]) -> crate::Result<(u8, MessageType)> {
     let version = header[0] >> 4;
+    check_protocol_version(version)?;
     let ty = (((header[0] & 0x0F) as i32) << 8) | header[1] as i32;
     let msg_type = MessageType::try_from(ty)
         .map_err(|_| crate::SyncthingError::protocol(format!("unknown message type: {}", ty)))?;

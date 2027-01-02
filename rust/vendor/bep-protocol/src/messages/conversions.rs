@@ -1,7 +1,8 @@
 //! Conversions between BEP wire types and syncthing_core types
 
 use super::{
-    FileInfoType, Index, IndexUpdate, WireBlockInfo, WireCounter, WireFileInfo, WireVector,
+    FileInfoType, FolderStopReason, FolderType, Index, IndexUpdate, WireBlockInfo, WireCounter,
+    WireDevice, WireFileInfo, WireFolder, WireVector,
 };
 
 impl From<syncthing_core::types::Vector> for WireVector {
@@ -201,6 +202,49 @@ impl From<IndexUpdate> for syncthing_core::types::IndexUpdate {
         Self {
             folder: upd.folder,
             files: upd.files.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+// ============================================
+// K10: ClusterConfig 交换的转换支撑
+// ============================================
+
+/// 设备 ID → WireDevice（仅携带 id；name/addresses 等属于设备配置层，
+/// ClusterConfig 交换不在转换处臆造缺失语义）。
+impl From<syncthing_core::DeviceId> for WireDevice {
+    fn from(id: syncthing_core::DeviceId) -> Self {
+        Self {
+            id: id.as_bytes().to_vec(),
+            ..Default::default()
+        }
+    }
+}
+
+/// 本地文件夹配置 → WireFolder（K10 ClusterConfig 发送侧的构造桥接）。
+///
+/// 映射规则：`label` 缺省为空串；`paused` 映射为 stop_reason
+/// （paused → `Paused`，否则 `Running`）；`folder_type` 四值一一对应；
+/// devices 仅携带 32 字节设备 ID。
+impl From<&syncthing_core::types::Folder> for WireFolder {
+    fn from(f: &syncthing_core::types::Folder) -> Self {
+        Self {
+            id: f.id.clone(),
+            label: f.label.clone().unwrap_or_default(),
+            r#type: (match f.folder_type {
+                syncthing_core::types::FolderType::SendReceive => FolderType::SendReceive,
+                syncthing_core::types::FolderType::SendOnly => FolderType::SendOnly,
+                syncthing_core::types::FolderType::ReceiveOnly => FolderType::ReceiveOnly,
+                syncthing_core::types::FolderType::ReceiveEncrypted => {
+                    FolderType::ReceiveEncrypted
+                }
+            }) as i32,
+            stop_reason: (if f.paused {
+                FolderStopReason::Paused
+            } else {
+                FolderStopReason::Running
+            }) as i32,
+            devices: f.devices.iter().map(|d| WireDevice::from(*d)).collect(),
         }
     }
 }
